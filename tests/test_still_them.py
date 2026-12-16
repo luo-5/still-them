@@ -35,6 +35,8 @@ class TestPrivacyRedactor(unittest.TestCase):
         fake_tuic = "tuic" + "://uuid:pass@198.51.100.10:443?sni=a"
         fake_pg = "postgres" + "://admin:pw@db.example.cloud:5432/prod"
         fake_vless = "vless" + "://uuid-1234@198.51.100.10:443?security=tls"
+        fake_socks = "socks5" + "://user:pass@198.51.100.10:1080"
+        fake_ssh = "ssh" + "://admin@198.51.100.10/home"
         fake_magnet = "magnet:?xt=urn:btih:0123456789abcdef"
 
         sample = (
@@ -42,11 +44,11 @@ class TestPrivacyRedactor(unittest.TestCase):
             f"还有{fake_url}和www.test-link.cn/abc以及{fake_proto_rel}\n"
             f"协议{fake_tg}、{fake_ftp}、{fake_magnet}\n"
             f"手机138-0013-8000与138 0013 8000与全角１３８００１３８０００座机010-82345678\n"
-            f"银行卡6222 0210 0111 2222 333与IPv6 2001:0db8::1\n"
+            f"银行卡6222 0210 0111 2222 333与IPv6 2001:0db8::1微信号wxid_abc12345xyz\n"
             f"邮箱alice.test@example.com身份证110101199001011234\n"
-            f"路径c:\\users\\alice\\Desktop\\secret.txt和C:/Users/bob/a.txt以及C:\\Users\\John Doe\\secret.txt\n"
+            f"路径c:\\users\\alice\\Desktop\\secret.txt和C:/Users/bob/桌面目录/a.txt以及C:\\Users\\John Doe\\secret.txt\n"
             f"密钥{fake_sk} {fake_gh} {fake_gh_pat} {fake_hf} {fake_bearer}\n"
-            f"节点{fake_vless} {fake_tuic} {fake_pg}\n"
+            f"节点{fake_vless} {fake_tuic} {fake_pg} {fake_socks} {fake_ssh}\n"
             f"文档profile.md和chat_history.json不要误伤"
         )
         redacted, _ = privacy_redactor.redact_text(sample)
@@ -56,10 +58,10 @@ class TestPrivacyRedactor(unittest.TestCase):
             "demo-site.example.org", "test-link.cn", "evil-cdn.example.net",
             "resolve?domain", "files.example.edu", "btih:",
             "138-0013-8000", "138 0013 8000", "１３８００１３８０００", "010-82345678",
-            "6222 0210", "2001:0db8::1", "alice.test@example.com", "110101199001011234",
-            "c:\\users\\alice", "C:/Users/bob", "John Doe",
+            "6222 0210", "2001:0db8::1", "wxid_abc12345xyz", "alice.test@example.com", "110101199001011234",
+            "c:\\users\\alice", "C:/Users/bob", "桌面目录", "John Doe",
             fake_sk, fake_gh, fake_gh_pat, fake_hf, "secretToken123",
-            "vless://", "tuic://", "uuid:pass", "postgres://",
+            "vless://", "tuic://", "uuid:pass", "postgres://", "socks5://", "ssh://",
         ):
             self.assertNotIn(leaked, redacted, f"Expected '{leaked}' to be redacted in:\n{redacted}")
 
@@ -216,6 +218,86 @@ class TestChatAnalyzer(unittest.TestCase):
             sep_stats = chat_analyzer.compute_linguistic_dna(separated)
             self.assertEqual(sep_stats["burst_and_length"]["max_burst"], 1)
             self.assertEqual(sep_stats["burst_and_length"]["total_turns"], 2)
+
+    def test_nested_multimodal_dicts_fence_escaping_and_full_lossless_chunking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = []
+            for i in range(1, 140):
+                day = 1 + (i // 20)
+                minute = i % 60
+                records.append(
+                    {
+                        "datetime_norm": f"2026-09-{day:02d} 12:{minute:02d}",
+                        "sender": "小蓝" if i % 2 == 0 else "我",
+                        "type": "text",
+                        "text": f"消息{i} ```不要炸围栏``` wxid_secret999" if i == 10 else f"日常聊第{i}条好嘛",
+                    }
+                )
+            for j in range(6):
+                records.append(
+                    {
+                        "datetime_norm": f"2026-09-15 20:0{j}",
+                        "sender": "小蓝",
+                        "type": "voice",
+                        "text": "",
+                        "ai_transcript": {
+                            "ai_transcript": "太得劲了吃热面皮",
+                            "tone_and_emotion": "轻松自然",
+                            "_usage": {"input_tokens": 99999, "thinking_tokens": 8888},
+                            "_model": "demo-model",
+                        },
+                    }
+                )
+            records.append(
+                {
+                    "datetime_norm": "2026-09-15 20:10",
+                    "sender": "小蓝",
+                    "type": "video",
+                    "text": "",
+                    "video_summary": {
+                        "title_or_author": "小猫打滚",
+                        "one_line_takeaway": "一只三花小猫在台阶打滚卖萌",
+                        "_usage": {"total_tokens": 12345},
+                    },
+                }
+            )
+            src = root / "multimodal.json"
+            src.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+            chunks_dir = root / "chunks"
+            stats, md = chat_analyzer.run_analysis(
+                [src],
+                target_names=["小蓝"],
+                self_names=["我"],
+                alias_target="代号M",
+                alias_self="我",
+                full_chunks_dir=chunks_dir,
+                chunk_max_msgs=55,
+                chunk_max_chars=4000,
+            )
+
+            # Nested metadata dict keys MUST NEVER pollute catchphrases or markdown
+            catchphrases_joined = " ".join(w for w, _ in stats["punctuation_and_style"]["top_catchphrases"])
+            self.assertNotIn("tokens", catchphrases_joined)
+            self.assertNotIn("input_tokens", md)
+            self.assertNotIn("_usage", md)
+
+            # Full-chunk manifest must guarantee exact 100% coverage & zero leaks
+            manifest = json.loads((chunks_dir / "chunks_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["coverage_pct"], 100.0)
+            self.assertEqual(manifest["written_content_messages"], stats["overview"]["total_content_messages"])
+            self.assertGreaterEqual(manifest["total_chunks"], 3)
+
+            combined_chunks = "\n".join(
+                (chunks_dir / c["file"]).read_text(encoding="utf-8") for c in manifest["chunks"]
+            )
+            self.assertIn("太得劲了吃热面皮", combined_chunks)
+            self.assertIn("三花小猫在台阶打滚卖萌", combined_chunks)
+            self.assertNotIn("wxid_secret999", combined_chunks)
+            self.assertNotIn("```不要炸围栏```", combined_chunks)
+            self.assertIn("'''不要炸围栏'''", combined_chunks)
+            self.assertEqual(privacy_redactor.scan_privacy_violations(combined_chunks), [])
 
 
 class TestProfileWriterAndVersioning(unittest.TestCase):

@@ -2,9 +2,30 @@
 
 ## Objective
 
-Convert the quantitative report and redacted two-way conversation slices (`analysis_bundle.md`) plus the user's intake notes into **concrete, behavioral, evidence-backed specifications**.
+Convert the quantitative report (`analysis_bundle.md`), **100% lossless full-corpus redacted chunks** (`full_chunks/chunk_01.md ...`), and the user's intake notes into **concrete, behavioral, evidence-backed specifications**.
 
 > **Golden Rule**: Chat evidence **always** overrides subjective adjectives and stereotypes (such as zodiac or MBTI labels). Human memory romanticizes or exaggerates; raw timestamps and real replies do not.
+
+---
+
+## Full-Corpus Map-Reduce Protocol (Mandatory When > 1,500 Messages)
+
+When `chunks_manifest.json` reports multiple chunks covering thousands or tens of thousands of messages, **never rely solely on stratified slices** — sampling misses mid-timeline everyday chemistry and creates severe late-stage recency bias.
+
+### Phase 1: Map (100% Chronological Coverage — Zero Skipped Chunks)
+Read **every** chunk listed in `chunks_manifest.json` (prefer parallel local read-only subagents grouped by 2–3 consecutive chunks each, or sequential local passes if subagents are unavailable). For each chunk / batch, extract a compact evidence note covering:
+1. **阶段时间与关系温度**：该时间段的真实相处氛围、主动度变化与关键生活事件。
+2. **日常真实语感（非极端态）**：平时最普通的接话方式、如何吐槽/接梗/敷衍/撒娇/换话题，挑出 3–5 段最传神的原话。
+3. **思维习惯与生活细节**：ta 关心的具体事、喜好与忌口、作息与社交圈、真实认知盲区。
+4. **称呼、口头禅与表情风格的变化**：是否随阶段迁移（如初识 vs 熟络 vs 后期）。
+5. **高张力/温情/反差瞬间**：真实的吵架、冷场、吃醋、护短、关心、深夜脆弱与给台阶方式。
+6. **反刻板纠偏**：本卷中有哪些细节证明 ta 并不是单一标签（防止脸谱化）。
+
+### Phase 2: Reduce (Cross-Timeline Synthesis & Anti-Recency Calibration)
+Combine all Map notes alongside `analysis_stats.json`:
+- **校正近因偏差**：把“最后几天吵架/冷淡”与“前几个月 80% 时间的真实日常底色”严格区分；现状界限要守住，但绝不能拿终局情绪覆盖掉 ta 原本完整的性格。
+- **区分高频共性与偶发梗**：只在某一天出现过一次的吃食/事件属于“可自然带出的记忆”，**不是**每三句话都要强行塞进去的人设口头禅。
+- **验证覆盖率**：确认已审阅 `chunks_manifest.json` 中的全部 `total_chunks` 卷（`coverage_pct == 100.0`）。
 
 ---
 

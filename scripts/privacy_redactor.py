@@ -37,7 +37,7 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         "proxy_or_db_uri",
         re.compile(
             rf"(?i)(?<![A-Za-z0-9])"
-            rf"(?:vless|vmess|trojan|tuic|ss|ssr|hysteria2?|wireguard|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)"
+            rf"(?:vless|vmess|trojan|tuic|ss|ssr|hysteria2?|wireguard|socks5h?|socks4a?|ssh|sftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)"
             rf"://[^{_URL_STOP}]+"
         ),
     ),
@@ -145,14 +145,19 @@ PII_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
         "[IP_REDACTED]",
     ),
     (
+        "wechat_id",
+        re.compile(r"(?<![A-Za-z0-9_-])wxid_[a-z0-9][a-z0-9_-]{5,}(?![A-Za-z0-9_-])"),
+        "[WECHAT_ID_REDACTED]",
+    ),
+    (
         "local_abs_path",
         re.compile(
             r"(?i)(?:"
             r"[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\]"
-            r"(?:[^\s\"'<>`|/\\\u4e00-\u9fff]+(?: [^\s\"'<>`|/\\\u4e00-\u9fff]+)?[/\\])+"
-            r"[^\s\"'<>`|/\\\u4e00-\u9fff]+|"
-            r"[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\][^\s\"'<>`|\u4e00-\u9fff]+|"
-            r"(?<![A-Za-z0-9:])/(?:Users|home)/[^\s\"'<>`|\u4e00-\u9fff]+"
+            r"(?:[^\s\"'<>`|/\\\u3002\uff0c\uff1b\uff01\uff1f\u3001\uff1a\u3010\u3011]+(?: [^\s\"'<>`|/\\\u3002\uff0c\uff1b\uff01\uff1f\u3001\uff1a\u3010\u3011]+)?[/\\])+"
+            r"[^\s\"'<>`|/\\\u3002\uff0c\uff1b\uff01\uff1f\u3001\uff1a\u3010\u3011]+|"
+            r"[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\][^\s\"'<>`|\u3002\uff0c\uff1b\uff01\uff1f\u3001\uff1a\u3010\u3011]+|"
+            r"(?<![A-Za-z0-9:])/(?:Users|home)/[^\s\"'<>`|\u3002\uff0c\uff1b\uff01\uff1f\u3001\uff1a\u3010\u3011]+"
             r")"
         ),
         "[PATH_REDACTED]",

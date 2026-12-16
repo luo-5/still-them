@@ -268,6 +268,49 @@ def _normalize_msg_type(raw_type: Any, has_voice: bool, has_video: bool) -> str:
     return "other"
 
 
+def _extract_voice_fields(rec: Dict[str, Any]) -> Tuple[str, str]:
+    """Cleanly extract spoken transcript and brief tone without leaking metadata dicts."""
+    raw_ai = rec.get("ai_transcript")
+    transcript = ""
+    tone = ""
+    if isinstance(raw_ai, dict):
+        transcript = str(raw_ai.get("ai_transcript") or raw_ai.get("transcript") or raw_ai.get("text") or "").strip()
+        tone = str(raw_ai.get("tone_and_emotion") or raw_ai.get("tone") or "").strip()
+    elif raw_ai is not None:
+        transcript = str(raw_ai).strip()
+
+    if not transcript:
+        for key in ("wechat_stt", "qq_stt", "native_stt", "stt"):
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                transcript = val.strip()
+                break
+    return transcript, tone[:48]
+
+
+def _extract_video_summary(rec: Dict[str, Any]) -> str:
+    """Cleanly extract video takeaway/title without leaking usage/model metadata dicts."""
+    raw_vs = rec.get("video_summary")
+    if isinstance(raw_vs, dict):
+        parts: List[str] = []
+        title = str(raw_vs.get("title_or_author") or raw_vs.get("title") or "").strip()
+        takeaway = str(raw_vs.get("one_line_takeaway") or raw_vs.get("summary") or raw_vs.get("visual_summary") or "").strip()
+        if title and not title.startswith("无"):
+            parts.append(title[:60])
+        if takeaway:
+            parts.append(takeaway[:110])
+        if parts:
+            return " | ".join(parts)
+    elif isinstance(raw_vs, str) and raw_vs.strip():
+        return raw_vs.strip()[:160]
+    return str(rec.get("description") or "").strip()[:140]
+
+
+def _escape_fences(text: str) -> str:
+    """Prevent accidental or adversarial closing of Markdown code fences in transcripts."""
+    return text.replace("```", "'''")
+
+
 def parse_json_chat(
     path: Path, target_names: Sequence[str], self_names: Sequence[str]
 ) -> List[ChatMessage]:
@@ -295,6 +338,7 @@ def parse_json_chat(
             continue
         raw_ts = (
             rec.get("timestamp_iso")
+            or rec.get("datetime_norm")
             or rec.get("datetime")
             or rec.get("timestamp")
             or rec.get("timestamp_group")
@@ -317,16 +361,15 @@ def parse_json_chat(
             or ""
         ).strip()
 
-        ai_transcript = str(rec.get("ai_transcript") or "").strip()
-        stt_fallback = str(rec.get("wechat_stt") or rec.get("qq_stt") or "").strip()
-        video_summary = str(rec.get("video_summary") or "").strip()
+        voice_transcript, voice_tone = _extract_voice_fields(rec)
+        video_summary = _extract_video_summary(rec)
         description = str(rec.get("description") or "").strip()
 
         raw_type = rec.get("type") or rec.get("msg_type") or "text"
         mtype = _normalize_msg_type(
             raw_type,
-            has_voice=bool(ai_transcript or stt_fallback),
-            has_video=bool(video_summary),
+            has_voice=bool(voice_transcript),
+            has_video=bool(rec.get("video_summary")),
         )
         if mtype == "timestamp":
             continue
@@ -343,9 +386,14 @@ def parse_json_chat(
         media_note = ""
         if mtype == "voice":
             # Keep spoken transcript inside media_note so STT punctuation never pollutes typing stats
-            transcript = ai_transcript or stt_fallback or text
+            transcript = voice_transcript or text
             text = ""
-            media_note = f"[语音] {transcript}" if transcript else "[语音消息]"
+            if transcript and voice_tone:
+                media_note = f"[语音] {transcript}（语气：{voice_tone}）"
+            elif transcript:
+                media_note = f"[语音] {transcript}"
+            else:
+                media_note = "[语音消息]"
         elif mtype == "video":
             summary = video_summary or description
             media_note = f"[视频] {summary}" if summary else "[视频消息]"
@@ -860,11 +908,13 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
     sticker_notes = [m.media_note for m in target_msgs if m.msg_type == "sticker" and m.media_note]
     sticker_keywords = _mine_catchphrases(sticker_notes, top_k=10) if sticker_notes else []
 
-    # Include voice transcripts in spoken catchphrase mining without polluting typing metrics
+    # Include voice transcripts (text only, excluding tone annotation) in spoken catchphrase mining
     spoken_texts = list(typed_texts)
     for m in target_msgs:
         if m.msg_type == "voice" and m.media_note.startswith("[语音] "):
-            spoken_texts.append(m.media_note[5:].strip())
+            spoken = m.media_note[5:].split("（语气：", 1)[0].strip()
+            if spoken:
+                spoken_texts.append(spoken)
 
     # Phase evolution (split chronologically into 3 buckets)
     dated_content = [m for m in content_msgs if m.timestamp is not None]
@@ -904,6 +954,7 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
             "target_initiations": target_initiations,
             "self_initiations": self_initiations,
             "target_initiation_pct": round(100.0 * target_initiations / max(1, total_init), 1),
+            "recommended_distillation_mode": "map_reduce_full" if len(content_msgs) > 1500 else "direct_full",
         },
         "burst_and_length": {
             "total_turns": len(bursts),
@@ -1147,6 +1198,7 @@ def render_analysis_markdown(
         f"- 有效双向消息总数：{ov['total_content_messages']} 条（{target_alias}：{ov['target_messages']} 条 [{ov['target_share_pct']}%] / {self_alias}：{ov['self_messages']} 条）",
         f"- 时间跨度：`{ov['first_timestamp'] or '未知'}` — `{ov['last_timestamp'] or '未知'}`",
         f"- 主动开启新话题（间隔≥3小时）：{target_alias} {ov['target_initiations']} 次（{ov['target_initiation_pct']}%） / {self_alias} {ov['self_initiations']} 次",
+        f"- 推荐蒸馏模式：`{ov.get('recommended_distillation_mode', 'direct_full')}`（>1500 条强烈建议使用 `--full-chunks-dir` 启用 100% 全量无缝分卷 Map-Reduce 精读）",
         f"- 隐私脱敏统计：{json.dumps(redaction_summary, ensure_ascii=False) if redaction_summary else '未检出需打码项'}",
         "",
         "## 2. 气泡拆句与微语言 DNA（去 AI 味核心参数，仅统计纯打字消息）",
@@ -1217,7 +1269,7 @@ def render_analysis_markdown(
                 if m.media_note and (not m.text or m.media_note not in m.text):
                     body_parts.append(m.media_note)
                 body = " ".join(body_parts).strip() or f"[{m.msg_type}]"
-                lines.append(f"{speaker}: {body}")
+                lines.append(f"{speaker}: {_escape_fences(body)}")
             lines.append("```")
             lines.append("")
 
@@ -1252,6 +1304,186 @@ def _merge_chronologically(batches: Sequence[List[ChatMessage]]) -> List[ChatMes
     return merged
 
 
+SYSTEM_EVENT_CUES = ("撤回", "通话", "朋友", "验证", "拍了拍", "红包", "转账", "拒收", "recalled", "call")
+
+
+def _assert_safe_output_dir(path: Path) -> None:
+    """Reject symlinked directories anywhere along the target chain."""
+    cur = path
+    for candidate in (cur, *cur.parents):
+        if candidate.exists() and candidate.is_symlink():
+            raise ValueError(f"Refusing to write through symlinked path: {candidate}")
+
+
+def _format_message_body(m: ChatMessage) -> str:
+    body_parts: List[str] = []
+    if m.quote_text:
+        q = m.quote_text.replace("\n", " ").strip()
+        if len(q) > 48:
+            q = q[:48] + "…"
+        body_parts.append(f"[引用: {q}]")
+    if m.text:
+        body_parts.append(m.text.replace("\n", " "))
+    if m.media_note and (not m.text or m.media_note not in m.text):
+        body_parts.append(m.media_note.replace("\n", " "))
+    return _escape_fences(" ".join(body_parts).strip() or f"[{m.msg_type}]")
+
+
+def export_full_chunks(
+    messages: Sequence[ChatMessage],
+    chunks_dir: Path,
+    *,
+    target_alias: str,
+    self_alias: str,
+    chunk_max_msgs: int = 1200,
+    chunk_max_chars: int = 28000,
+) -> Dict[str, Any]:
+    """Export 100% of redacted dialogue chronologically into continuous chunks for Map-Reduce.
+
+    Splits preferentially at natural conversation boundaries (>=30 min silence)
+    and verifies exact 100% content-message coverage in ``chunks_manifest.json``.
+    """
+    _assert_safe_output_dir(chunks_dir)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+
+    # Keep every target/self message plus meaningful system cues (calls/recalls/friend notices)
+    stream: List[ChatMessage] = []
+    for m in messages:
+        if m.role in {"target", "self"}:
+            stream.append(m)
+        elif m.role == "system":
+            combined = f"{m.text} {m.media_note}".lower()
+            if any(cue in combined for cue in SYSTEM_EVENT_CUES):
+                stream.append(m)
+
+    total_content = sum(1 for m in stream if m.role in {"target", "self"})
+    max_msgs = max(50, int(chunk_max_msgs))
+    max_chars = max(2000, int(chunk_max_chars))
+    soft_msgs = int(max_msgs * 0.8)
+    soft_chars = int(max_chars * 0.8)
+
+    chunk_groups: List[List[ChatMessage]] = []
+    cur_group: List[ChatMessage] = []
+    cur_content_n = 0
+    cur_chars = 0
+    prev_epoch: Optional[float] = None
+
+    for m in stream:
+        est_len = len(m.text) + len(m.media_note) + min(len(m.quote_text), 48) + 16
+        gap_sec = (
+            (m.epoch_sec - prev_epoch)
+            if (prev_epoch is not None and m.epoch_sec is not None)
+            else 0.0
+        )
+        at_natural_break = gap_sec >= 1800.0
+        should_split = False
+        if cur_group and cur_content_n > 0:
+            if cur_content_n >= max_msgs or (cur_chars + est_len) >= max_chars:
+                should_split = True
+            elif at_natural_break and (cur_content_n >= soft_msgs or cur_chars >= soft_chars):
+                should_split = True
+
+        if should_split:
+            chunk_groups.append(cur_group)
+            cur_group = []
+            cur_content_n = 0
+            cur_chars = 0
+
+        cur_group.append(m)
+        if m.role in {"target", "self"}:
+            cur_content_n += 1
+        cur_chars += est_len
+        if m.epoch_sec is not None:
+            prev_epoch = m.epoch_sec
+
+    if cur_group:
+        chunk_groups.append(cur_group)
+
+    # Remove stale numbered chunk files from previous runs if chunk count shrunk
+    expected_names = {f"chunk_{i:02d}.md" for i in range(1, len(chunk_groups) + 1)}
+    for existing in chunks_dir.iterdir():
+        if (
+            not existing.is_symlink()
+            and existing.is_file()
+            and re.fullmatch(r"chunk_\d+\.md", existing.name)
+            and existing.name not in expected_names
+        ):
+            existing.unlink()
+
+    manifest_chunks: List[Dict[str, Any]] = []
+    written_content = 0
+
+    for idx, grp in enumerate(chunk_groups, 1):
+        fname = f"chunk_{idx:02d}.md"
+        fpath = chunks_dir / fname
+        if fpath.exists() and fpath.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlinked chunk file: {fpath}")
+
+        content_in_grp = [m for m in grp if m.role in {"target", "self"}]
+        target_n = sum(1 for m in content_in_grp if m.role == "target")
+        self_n = sum(1 for m in content_in_grp if m.role == "self")
+        dated = [m.timestamp_str for m in grp if m.timestamp_str]
+        start_ts = dated[0] if dated else ""
+        end_ts = dated[-1] if dated else ""
+
+        lines: List[str] = [
+            f"# 全量脱敏对话分卷 {idx:02d} / {len(chunk_groups):02d} — {target_alias}",
+            f"> 时间范围：`{start_ts or '未知'}` ~ `{end_ts or '未知'}`｜有效双向消息：{len(content_in_grp)} 条（{target_alias} {target_n} / {self_alias} {self_n}）",
+            "",
+            "```text",
+        ]
+        last_ts_header = ""
+        for m in grp:
+            if m.timestamp_str and m.timestamp_str != last_ts_header:
+                lines.append(f"--- {m.timestamp_str} ---")
+                last_ts_header = m.timestamp_str
+            if m.role == "target":
+                speaker = target_alias
+            elif m.role == "self":
+                speaker = self_alias
+            else:
+                speaker = "[系统]"
+            lines.append(f"{speaker}: {_format_message_body(m)}")
+        lines.append("```")
+        lines.append("")
+
+        chunk_text = "\n".join(lines)
+        fpath.write_text(chunk_text, encoding="utf-8")
+        written_content += len(content_in_grp)
+        manifest_chunks.append(
+            {
+                "chunk_id": idx,
+                "file": fname,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "content_messages": len(content_in_grp),
+                "target_messages": target_n,
+                "self_messages": self_n,
+                "char_count": len(chunk_text),
+            }
+        )
+
+    if written_content != total_content:
+        raise ValueError(
+            f"Full-chunk coverage mismatch: written={written_content}, expected={total_content}"
+        )
+
+    manifest: Dict[str, Any] = {
+        "target_alias": target_alias,
+        "self_alias": self_alias,
+        "total_content_messages": total_content,
+        "written_content_messages": written_content,
+        "coverage_pct": 100.0 if total_content > 0 else 0.0,
+        "total_chunks": len(manifest_chunks),
+        "chunks": manifest_chunks,
+    }
+    manifest_path = chunks_dir / "chunks_manifest.json"
+    if manifest_path.exists() and manifest_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked manifest: {manifest_path}")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
 def run_analysis(
     inputs: Sequence[Path],
     target_names: Sequence[str],
@@ -1261,6 +1493,9 @@ def run_analysis(
     alias_self: str,
     max_per_category: int = 3,
     extra_redact_names: Optional[Dict[str, str]] = None,
+    full_chunks_dir: Optional[Path] = None,
+    chunk_max_msgs: int = 1200,
+    chunk_max_chars: int = 28000,
 ) -> Tuple[Dict[str, Any], str]:
     batches = [load_chat_file(p, target_names, self_names) for p in inputs]
     all_messages = _merge_chronologically(batches)
@@ -1288,6 +1523,22 @@ def run_analysis(
             redaction_totals.update(cnt)
 
     stats = compute_linguistic_dna(all_messages)
+    if full_chunks_dir is not None:
+        manifest = export_full_chunks(
+            all_messages,
+            full_chunks_dir,
+            target_alias=alias_target,
+            self_alias=alias_self,
+            chunk_max_msgs=chunk_max_msgs,
+            chunk_max_chars=chunk_max_chars,
+        )
+        stats["full_chunks"] = {
+            "dir": str(full_chunks_dir),
+            "total_chunks": manifest["total_chunks"],
+            "coverage_pct": manifest["coverage_pct"],
+            "manifest": str(full_chunks_dir / "chunks_manifest.json"),
+        }
+
     sampled = sample_stratified_dialogues(all_messages, max_per_category=max_per_category)
     md = render_analysis_markdown(
         stats,
@@ -1337,6 +1588,22 @@ def main() -> None:
         default=3,
         help="Max dialogue slices per category (default: 3)",
     )
+    parser.add_argument(
+        "--full-chunks-dir",
+        help="Optional directory to export 100%% lossless chronological redacted chunks for full Map-Reduce distillation",
+    )
+    parser.add_argument(
+        "--chunk-max-msgs",
+        type=int,
+        default=1200,
+        help="Max content messages per full chunk (default: 1200)",
+    )
+    parser.add_argument(
+        "--chunk-max-chars",
+        type=int,
+        default=28000,
+        help="Max characters per full chunk (default: 28000)",
+    )
     args = parser.parse_args()
 
     self_names = args.self_name if args.self_name else ["我", "Me"]
@@ -1354,6 +1621,7 @@ def main() -> None:
             sys.exit(1)
 
     try:
+        chunks_dir = Path(args.full_chunks_dir).expanduser() if args.full_chunks_dir else None
         stats, md = run_analysis(
             input_paths,
             args.target,
@@ -1362,6 +1630,9 @@ def main() -> None:
             alias_self=args.alias_self,
             max_per_category=max(1, args.max_per_category),
             extra_redact_names=extra_map,
+            full_chunks_dir=chunks_dir,
+            chunk_max_msgs=max(50, args.chunk_max_msgs),
+            chunk_max_chars=max(2000, args.chunk_max_chars),
         )
 
         out_md = Path(args.output).expanduser()
@@ -1376,16 +1647,15 @@ def main() -> None:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    print(
-        json.dumps(
-            {
-                "output": str(out_md),
-                "total_content_messages": stats["overview"]["total_content_messages"],
-                "target_messages": stats["overview"]["target_messages"],
-            },
-            ensure_ascii=False,
-        )
-    )
+    summary_out: Dict[str, Any] = {
+        "output": str(out_md),
+        "total_content_messages": stats["overview"]["total_content_messages"],
+        "target_messages": stats["overview"]["target_messages"],
+        "recommended_mode": stats["overview"]["recommended_distillation_mode"],
+    }
+    if "full_chunks" in stats:
+        summary_out["full_chunks"] = stats["full_chunks"]
+    print(json.dumps(summary_out, ensure_ascii=False))
 
 
 if __name__ == "__main__":

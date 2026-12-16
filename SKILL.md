@@ -48,19 +48,21 @@ Read **only** the reference document needed for the active phase:
 ### Step 1: Lightweight Context Intake
 Read [references/intake.md](./references/intake.md) and collect minimal context (codename, relationship background, subjective impression, local chat file paths, and both parties' sender names). Everything except the codename is optional.
 
-### Step 2: Offline Chat Analysis, Redaction & Stratified Sampling
+### Step 2: Offline Chat Analysis, Redaction & Lossless Full-Corpus Chunking
 If the user supplies local chat exports (structured JSON, WeChat TXT/CSV/HTML, QQ TXT/MHT, or Markdown/plain text), run the zero-dependency analyzer first (single-line command works in Windows PowerShell 5.1, bash, and zsh):
 
 ```bash
-python -B "{skill_root}/scripts/chat_analyzer.py" --input "<chat_file_path>" --target "<target_sender_name>" --self-name "<your_sender_name>" --alias-target "<codename>" --alias-self "我" --output "./private_work/analysis_bundle.md" --json-out "./private_work/analysis_stats.json"
+python -B "{skill_root}/scripts/chat_analyzer.py" --input "<chat_file_path>" --target "<target_sender_name>" --self-name "<your_sender_name>" --alias-target "<codename>" --alias-self "我" --output "./private_work/analysis_bundle.md" --json-out "./private_work/analysis_stats.json" --full-chunks-dir "./private_work/full_chunks"
 ```
 
 - Repeat `--input` to merge multiple files; repeat `--target` / `--self-name` for multiple nicknames; pass `--extra-redact "OLD=NEW"` to mask any additional names or places.
-- Outputs quantitative micro-linguistic DNA (true <=3-minute burst patterns, typed-only punctuation/period rate, laughter/particle fingerprints, active hours, initiator ratio, multimedia habits) plus **redacted, multi-stage two-way conversation slices**.
-- Read `./private_work/analysis_bundle.md` for Step 3.
+- Outputs quantitative micro-linguistic DNA (true <=3-minute burst patterns, typed-only punctuation/period rate, laughter/particle fingerprints, active hours, initiator ratio, multimedia habits), stratified slices, **and 100% lossless chronological redacted chunks (`./private_work/full_chunks/chunk_01.md ...` + `chunks_manifest.json` with verified `coverage_pct: 100.0`)**.
+- **Adaptive Full-Corpus Routing**:
+  - `<= 1,500` content messages (`direct_full`): read `analysis_bundle.md` plus every chunk in `./private_work/full_chunks/` directly.
+  - `> 1,500` content messages (`map_reduce_full`): **never** substitute a tiny sample for the full history — run the **Full-Corpus Map-Reduce** procedure in Step 3 so **100%** of chunks are read chronologically (via parallel local read-only subagents or sequential passes) before synthesizing `memory.md` and `persona.md`.
 
-### Step 3: Micro-Linguistic DNA & Relational Pattern Analysis
-Read [references/linguistic_dna_analyzer.md](./references/linguistic_dna_analyzer.md). Extract evidence-grounded observations along two tracks:
+### Step 3: Micro-Linguistic DNA & Relational Pattern Analysis (Full-Corpus Map-Reduce)
+Read [references/linguistic_dna_analyzer.md](./references/linguistic_dna_analyzer.md). For long histories (`> 1,500` messages), execute its Map-Reduce protocol across **all** chunks in `chunks_manifest.json` so zero time periods are skipped and late-stage recency bias is avoided. Extract evidence-grounded observations along two tracks:
 - **Track A (Relationship Memory)**: timeline phases, shared routines, inside jokes, conflict scripts, warm moments, turning points.
 - **Track B (High-Fidelity Persona)**: micro-linguistic fingerprint, multi-bubble pacing, emotional state machine with realistic baseline ratio, authentic edges & contradictions, real dialogue anchors.
 
