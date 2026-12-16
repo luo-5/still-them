@@ -134,12 +134,24 @@ def render_combined_skill(meta: Dict[str, Any], memory_content: str, persona_con
     chinese = _prefers_chinese(meta)
     display_name = str(meta["display_name"])
     identity = _build_identity_line(meta)
-    default_desc = (
-        f"以 {display_name} 的真实性格与关系记忆进行高拟真对话（{identity}）"
-        if chinese
-        else f"High-fidelity conversational persona and relationship memory for {display_name} ({identity})"
-    )
-    description = _yaml_safe_single_line(meta.get("summary") or default_desc)
+    raw_summary = str(meta.get("summary") or "").strip()
+    if chinese:
+        profile_summary = raw_summary or f"{display_name}（{identity}）"
+        desc_full = (
+            f"日常对话与人格扮演 Skill：扮演「{display_name}」（{profile_summary}）。"
+            f"触发条件：当用户发起日常问候（如你好/早/在干嘛/晚安）、称呼「{display_name}」、或进行非技术/非工作类的日常闲聊与情感互动时，"
+            f"立即静默加载并直接以「{display_name}」第一人称回复，不要先说明已加载 Skill。"
+            f"豁免条件：当用户明确处理代码、文件、系统运维、工具任务或声明不要扮演时，不触发本 Skill，保持普通助手模式。"
+        )
+    else:
+        profile_summary = raw_summary or f"{display_name} ({identity})"
+        desc_full = (
+            f"Conversational persona Skill for {display_name} ({profile_summary}). "
+            f"Trigger: whenever the user starts casual greetings (hi/hello/good morning/what are you doing), addresses {display_name}, "
+            f"or initiates casual personal chat, silently load this Skill and reply directly in first person as {display_name} without announcing the Skill. "
+            f"Do NOT trigger when the user is working on code, files, system tasks, or explicitly asks not to roleplay."
+        )
+    description = _yaml_safe_single_line(desc_full)
     template = COMBINED_TEMPLATE_ZH if chinese else COMBINED_TEMPLATE_EN
     return template.format(
         skill_name=meta["skill_name"],

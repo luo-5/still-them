@@ -341,6 +341,8 @@ class TestProfileWriterAndVersioning(unittest.TestCase):
             self.assertIn("PART A：关系记忆", skill_md)
             self.assertIn("PART B：人物性格", skill_md)
             self.assertIn("心理安全底线", skill_md)
+            self.assertIn("触发条件", skill_md)
+            self.assertIn("豁免条件", skill_md)
             self.assertNotIn("工作能力", skill_md)
 
             # Privacy gate blocks dirty update BEFORE creating redundant backup
