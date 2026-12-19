@@ -3,14 +3,6 @@
 
 Zero third-party dependencies (Python 3.9+ standard library only).
 Zero network calls. Never opens or fetches any link inside chat history.
-
-Supported local input formats:
-  1. Structured chat JSON (supports multimodal fields such as sticker/image
-     descriptions, voice transcripts, video summaries, and quoted replies)
-  2. WeChat exported TXT / CSV (including numeric Type codes & IsSender) / HTML
-  3. QQ exported TXT / MIME MHT (decodes quoted-printable, skips Base64 binaries)
-  4. Generic Markdown / plain-text dialogue transcripts (both "Name: text" and
-     Chinese "Name：text" without spaces)
 """
 
 from __future__ import annotations
@@ -19,22 +11,26 @@ import argparse
 import csv
 import email
 import html
+import io
 import json
 import math
 import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from privacy_redactor import redact_text  # noqa: E402
+from version_manager import atomic_write_text, ensure_private_dir, read_text_auto  # noqa: E402
+
+ANALYZER_VERSION = "1.1.0"
 
 
 # ─── Normalized Message Model ──────────────────────────────────────────────────
@@ -52,20 +48,10 @@ class ChatMessage:
     quote_text: str = ""
     media_note: str = ""
     platform: str = ""
+    has_time: bool = True
 
 
 # ─── Encoding & Date/Time Helpers ──────────────────────────────────────────────
-
-def _read_text_auto(path: Path) -> str:
-    """Read UTF-8 (with or without BOM) or Windows GB18030 cleanly."""
-    raw = path.read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
 
 DATETIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -78,28 +64,91 @@ DATETIME_FORMATS = (
     "%Y年%m月%d日 %H:%M",
 )
 
+DATE_ONLY_RE = re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?$")
 DT_REGEX = re.compile(
-    r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?)"
+    r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:?\d{2})?)"
 )
+EPOCH_STR_RE = re.compile(r"^\d{10}(?:\d{3})?(?:\.\d+)?$")
 
 
-def parse_timestamp(raw: Any) -> Tuple[Optional[datetime], Optional[float], str]:
-    """Parse timestamps including ISO-8601 with fractional seconds & offsets."""
+def _parse_display_tz(raw: Optional[str]) -> Optional[timezone]:
+    if not raw:
+        return None
+    s = raw.strip().upper()
+    if s in {"UTC", "Z"}:
+        return timezone.utc
+    m = re.fullmatch(r"([+-])(\d{2}):?(\d{2})", s)
+    if not m:
+        raise ValueError(f"invalid --display-tz '{raw}' (expected UTC or +HH:MM / -HH:MM)")
+    sign = 1 if m.group(1) == "+" else -1
+    hours, mins = int(m.group(2)), int(m.group(3))
+    if hours > 23 or mins > 59:
+        raise ValueError(f"invalid --display-tz offset: '{raw}'")
+    return timezone(timedelta(hours=sign * hours, minutes=sign * mins))
+
+
+def _format_wall(dt_aware_or_naive: datetime, display_tz: Optional[timezone]) -> Tuple[datetime, str]:
+    if dt_aware_or_naive.tzinfo is not None:
+        if display_tz is not None:
+            conv = dt_aware_or_naive.astimezone(display_tz).replace(tzinfo=None)
+        else:
+            # Preserve the original message wall-clock hour/minute rather than host TZ shift.
+            conv = dt_aware_or_naive.replace(tzinfo=None)
+    else:
+        conv = dt_aware_or_naive
+    return conv, conv.strftime("%Y-%m-%d %H:%M")
+
+
+def parse_timestamp(
+    raw: Any,
+    *,
+    display_tz: Optional[timezone] = None,
+) -> Tuple[Optional[datetime], Optional[float], str, bool]:
+    """Parse timestamps including ISO-8601 with ms/offsets and numeric epoch strings.
+
+    Never echoes unparseable raw input back as timestamp_str (prevents PII/fence injection).
+    Returns ``(wall_dt, epoch_sec, formatted_ts, has_time)``.
+    """
     if raw is None:
-        return None, None, ""
+        return None, None, "", False
     if isinstance(raw, (int, float)) and raw > 1_000_000_000:
         val = float(raw) / 1000.0 if raw > 10_000_000_000 else float(raw)
         try:
-            dt_local = datetime.fromtimestamp(val)
-            return dt_local, val, dt_local.strftime("%Y-%m-%d %H:%M:%S")
+            tz = display_tz or timezone.utc
+            dt_obj = datetime.fromtimestamp(val, tz=tz).replace(tzinfo=None)
+            return dt_obj, val, dt_obj.strftime("%Y-%m-%d %H:%M:%S"), True
         except (OSError, OverflowError, ValueError):
-            return None, None, str(raw)
+            return None, None, "", False
 
     s = str(raw).strip()
     if not s:
-        return None, None, ""
+        return None, None, "", False
+    # Strip enclosing square brackets like "[2026-08-01 10:00:00]"
+    if len(s) >= 2 and s[0] == "[" and s[-1] == "]":
+        s = s[1:-1].strip()
 
-    # 1. Try standard ISO-8601 (handles milliseconds, Z, +08:00, -05:00)
+    if EPOCH_STR_RE.fullmatch(s):
+        num = float(s)
+        val = num / 1000.0 if num > 10_000_000_000 else num
+        try:
+            tz = display_tz or timezone.utc
+            dt_obj = datetime.fromtimestamp(val, tz=tz).replace(tzinfo=None)
+            return dt_obj, val, dt_obj.strftime("%Y-%m-%d %H:%M:%S"), True
+        except (OSError, OverflowError, ValueError):
+            return None, None, "", False
+
+    # Pure date heading (e.g. "2026-08-03") must NOT enter 00:00 midnight hour buckets.
+    if DATE_ONLY_RE.fullmatch(s):
+        norm = s.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
+        parts = norm.split("-")
+        if len(parts) == 3:
+            try:
+                dt_d = datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+                return dt_d, dt_d.timestamp(), dt_d.strftime("%Y-%m-%d"), False
+            except ValueError:
+                pass
+
+    # 1. Standard ISO-8601 (handles fractional seconds, Z, +08:00, -05:00)
     iso_cand = s
     if iso_cand.endswith(("Z", "z")):
         iso_cand = iso_cand[:-1] + "+00:00"
@@ -107,33 +156,28 @@ def parse_timestamp(raw: Any) -> Tuple[Optional[datetime], Optional[float], str]
         dt_iso = datetime.fromisoformat(iso_cand)
         if dt_iso.tzinfo is not None:
             epoch = dt_iso.timestamp()
-            # Keep wall-clock local time for accurate hour-of-day behavior
-            wall = dt_iso.astimezone().replace(tzinfo=None)
-            return wall, epoch, wall.strftime("%Y-%m-%d %H:%M")
-        return dt_iso, dt_iso.timestamp(), dt_iso.strftime("%Y-%m-%d %H:%M")
+            wall, ts_str = _format_wall(dt_iso, display_tz)
+            return wall, epoch, ts_str, True
+        return dt_iso, dt_iso.timestamp(), dt_iso.strftime("%Y-%m-%d %H:%M"), True
     except ValueError:
         pass
 
-    # 2. Try common explicit chat export formats
+    # 2. Common explicit chat export formats (with optional fractional seconds)
+    no_frac = re.sub(r"\.\d{1,6}$", "", s)
     for fmt in DATETIME_FORMATS:
         try:
-            dt = datetime.strptime(s, fmt)
-            return dt, dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M")
+            dt = datetime.strptime(no_frac, fmt)
+            return dt, dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M"), True
         except ValueError:
             continue
 
-    # 3. Extract embedded YYYY-MM-DD HH:MM(:SS)
+    # 3. Extract embedded datetime
     m = DT_REGEX.search(s)
     if m:
         snippet = m.group(1)
-        normalized = snippet.replace("年", "-").replace("月", "-").replace("日", "")
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
-            try:
-                dt = datetime.strptime(normalized, fmt)
-                return dt, dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M")
-            except ValueError:
-                continue
-    return None, None, s
+        if snippet != s:
+            return parse_timestamp(snippet, display_tz=display_tz)
+    return None, None, "", False
 
 
 # ─── Format Parsers ────────────────────────────────────────────────────────────
@@ -156,7 +200,10 @@ class _HTMLTextExtractor(HTMLParser):
         t = tag.lower()
         if t in {"script", "style", "noscript"} and self._skip_depth > 0:
             self._skip_depth -= 1
-        elif t in {"p", "div", "tr", "li", "td", "th"}:
+        elif t in {"td", "th"}:
+            if self._skip_depth == 0 and self._buf:
+                self._buf.append(" ")
+        elif t in {"p", "div", "tr", "li", "h1", "h2", "h3", "h4"}:
             self._flush()
 
     def handle_data(self, data: str) -> None:
@@ -164,7 +211,7 @@ class _HTMLTextExtractor(HTMLParser):
             self._buf.append(data)
 
     def _flush(self) -> None:
-        text = html.unescape("".join(self._buf)).strip()
+        text = " ".join(html.unescape("".join(self._buf)).split())
         if text:
             self.lines.append(text)
         self._buf = []
@@ -193,7 +240,6 @@ def _matches_sender(sender: str, candidates: Sequence[str]) -> bool:
     if not s:
         return False
     s_low = s.lower()
-    # Strip trailing parenthesized QQ/ID such as "Name(123456)"
     s_bare = re.sub(r"\s*[\(\uff08][^\)\uff09]+[\)\uff09]\s*$", "", s).strip().lower()
     for cand in candidates:
         c = (cand or "").strip().lower()
@@ -219,9 +265,14 @@ def _classify_role(
     if is_sender_flag is True:
         return "self"
     if is_sender_flag is False and target_names:
-        # In WeChat CSV exports where IsSender=0 unambiguously denotes the chat partner
-        if not s or _matches_sender(s, target_names) or not _matches_sender(s, self_names):
+        # In 1-on-1 exports empty sender implies chat partner; in group exports non-empty must match target_names.
+        if not s:
             return "target"
+        if _matches_sender(s, target_names):
+            return "target"
+        if _matches_sender(s, self_names):
+            return "self"
+        return "other"
     if not s:
         return "system"
     if _matches_sender(s, target_names):
@@ -269,7 +320,6 @@ def _normalize_msg_type(raw_type: Any, has_voice: bool, has_video: bool) -> str:
 
 
 def _extract_voice_fields(rec: Dict[str, Any]) -> Tuple[str, str]:
-    """Cleanly extract spoken transcript and brief tone without leaking metadata dicts."""
     raw_ai = rec.get("ai_transcript")
     transcript = ""
     tone = ""
@@ -289,7 +339,6 @@ def _extract_voice_fields(rec: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def _extract_video_summary(rec: Dict[str, Any]) -> str:
-    """Cleanly extract video takeaway/title without leaking usage/model metadata dicts."""
     raw_vs = rec.get("video_summary")
     if isinstance(raw_vs, dict):
         parts: List[str] = []
@@ -306,32 +355,68 @@ def _extract_video_summary(rec: Dict[str, Any]) -> str:
     return str(rec.get("description") or "").strip()[:140]
 
 
+def _extract_safe_text_value(raw: Any) -> str:
+    """Safely extract text from string or whitelisted nested dict keys without leaking msgid dicts."""
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        for key in ("body", "text", "content", "title"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+    if isinstance(raw, (list, tuple)):
+        return " ".join(str(x).strip() for x in raw if isinstance(x, str) and x.strip())
+    return str(raw).strip()
+
+
 def _escape_fences(text: str) -> str:
-    """Prevent accidental or adversarial closing of Markdown code fences in transcripts."""
     return text.replace("```", "'''")
 
 
+def _parse_bool_flag(raw: Any) -> Optional[bool]:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if s in {"1", "true", "yes", "是"}:
+        return True
+    if s in {"0", "false", "no", "否"}:
+        return False
+    return None
+
+
 def parse_json_chat(
-    path: Path, target_names: Sequence[str], self_names: Sequence[str]
+    path: Path,
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
-    data = json.loads(_read_text_auto(path))
+    data = json.loads(read_text_auto(path))
     if isinstance(data, list):
-        records = data
+        records: Any = data
     elif isinstance(data, dict):
         records = (
             data.get("messages")
-            or data.get("records")
-            or data.get("data")
-            or data.get("items")
-            or []
+            if "messages" in data
+            else data.get("records")
+            if "records" in data
+            else data.get("data")
+            if "data" in data
+            else data.get("items")
+            if "items" in data
+            else []
         )
     else:
         records = []
+    if not isinstance(records, list):
+        raise ValueError(f"JSON messages container must be a list in {path}")
 
     out: List[ChatMessage] = []
     last_dt: Optional[datetime] = None
     last_epoch: Optional[float] = None
     last_ts_str = ""
+    last_has_time = False
 
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
@@ -346,12 +431,11 @@ def parse_json_chat(
             or rec.get("StrTime")
             or ""
         )
-        dt, epoch, ts_str = parse_timestamp(raw_ts)
+        dt, epoch, ts_str, has_time = parse_timestamp(raw_ts, display_tz=display_tz)
         if dt is not None:
-            last_dt, last_epoch, last_ts_str = dt, epoch, ts_str
+            last_dt, last_epoch, last_ts_str, last_has_time = dt, epoch, ts_str, has_time
         else:
-            dt, epoch = last_dt, last_epoch
-            ts_str = ts_str or last_ts_str
+            dt, epoch, ts_str, has_time = last_dt, last_epoch, last_ts_str, last_has_time
 
         sender = str(
             rec.get("sender")
@@ -361,11 +445,14 @@ def parse_json_chat(
             or ""
         ).strip()
 
+        is_sender_raw = rec.get("IsSender") if "IsSender" in rec else rec.get("is_sender")
+        is_sender_flag = _parse_bool_flag(is_sender_raw)
+
         voice_transcript, voice_tone = _extract_voice_fields(rec)
         video_summary = _extract_video_summary(rec)
         description = str(rec.get("description") or "").strip()
 
-        raw_type = rec.get("type") or rec.get("msg_type") or "text"
+        raw_type = rec.get("Type") if "Type" in rec else (rec.get("type") or rec.get("msg_type") or "text")
         mtype = _normalize_msg_type(
             raw_type,
             has_voice=bool(voice_transcript),
@@ -374,18 +461,20 @@ def parse_json_chat(
         if mtype == "timestamp":
             continue
 
-        text = str(
+        raw_text_field = (
             rec.get("text")
-            or rec.get("content")
-            or rec.get("message")
-            or rec.get("StrContent")
-            or ""
-        ).strip()
-        quote_text = str(rec.get("quote_text") or rec.get("quote") or "").strip()
+            if rec.get("text") is not None
+            else rec.get("content")
+            if rec.get("content") is not None
+            else rec.get("message")
+            if rec.get("message") is not None
+            else rec.get("StrContent")
+        )
+        text = _extract_safe_text_value(raw_text_field)
+        quote_text = _extract_safe_text_value(rec.get("quote_text") or rec.get("quote"))
 
         media_note = ""
         if mtype == "voice":
-            # Keep spoken transcript inside media_note so STT punctuation never pollutes typing stats
             transcript = voice_transcript or text
             text = ""
             if transcript and voice_tone:
@@ -404,7 +493,10 @@ def parse_json_chat(
         elif description and not text:
             media_note = f"[{mtype}] {description}"
 
-        role = _classify_role(sender, mtype, target_names, self_names)
+        if mtype == "text" and not text and not media_note and not quote_text:
+            continue
+
+        role = _classify_role(sender, mtype, target_names, self_names, is_sender_flag=is_sender_flag)
         platform = str(rec.get("platform") or rec.get("source") or "").strip()
         out.append(
             ChatMessage(
@@ -419,28 +511,23 @@ def parse_json_chat(
                 quote_text=quote_text,
                 media_note=media_note,
                 platform=platform,
+                has_time=has_time,
             )
         )
     return out
 
 
-def _parse_bool_flag(raw: Any) -> Optional[bool]:
-    if raw is None:
-        return None
-    s = str(raw).strip().lower()
-    if s in {"1", "true", "yes", "是"}:
-        return True
-    if s in {"0", "false", "no", "否"}:
-        return False
-    return None
-
-
 def parse_csv_chat(
-    path: Path, target_names: Sequence[str], self_names: Sequence[str]
+    path: Path,
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
     out: List[ChatMessage] = []
-    content = _read_text_auto(path)
-    reader = csv.DictReader(content.splitlines())
+    content = read_text_auto(path)
+    # Use StringIO with newline="" so quoted multi-line CSV cells stay intact.
+    reader = csv.DictReader(io.StringIO(content, newline=""))
     for idx, row in enumerate(reader):
         ts_raw = (
             row.get("StrTime")
@@ -472,7 +559,7 @@ def parse_csv_chat(
         ).strip()
         raw_type = row.get("Type") or row.get("type") or row.get("类型") or "text"
         mtype = _normalize_msg_type(raw_type, has_voice=False, has_video=False)
-        dt, epoch, ts_str = parse_timestamp(ts_raw)
+        dt, epoch, ts_str, has_time = parse_timestamp(ts_raw, display_tz=display_tz)
         role = _classify_role(
             sender,
             mtype,
@@ -480,8 +567,6 @@ def parse_csv_chat(
             self_names,
             is_sender_flag=is_sender_flag,
         )
-        if role == "system":
-            continue
         if text or mtype != "text":
             out.append(
                 ChatMessage(
@@ -493,31 +578,42 @@ def parse_csv_chat(
                     role=role,
                     msg_type=mtype,
                     text=text,
+                    has_time=has_time,
                 )
             )
     return out
 
 
-# 1) "2026-08-01 10:00:00 Name(123)" or "2026-08-01 10:00:00 Name: inline text"
-_LINE_TS_FIRST = re.compile(
-    r"^(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?)\s+(.+)$"
-)
-# 2) "Name 2026-08-01 10:00:00"
-_LINE_SENDER_FIRST_TS = re.compile(
-    r"^(.+?)\s+(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?)\s*$"
-)
-# 3) "Name: text" or "Name：text" (spaces optional after colon)
-_LINE_SENDER_COLON = re.compile(r"^(?:\*\*)?([^:\uff1a\n]{1,30})(?:\*\*)?[:\uff1a]\s*(.+)$")
+_TS_CORE = r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:?\d{2})?"
+_LINE_TS_FIRST = re.compile(rf"^\[?({_TS_CORE})\]?\s+(.+)$")
+_LINE_SENDER_FIRST_TS = re.compile(rf"^(.+?)\s+\[?({_TS_CORE})\]?\s*$")
+_LINE_TS_ONLY = re.compile(rf"^\[?({_TS_CORE})\]?\s*$")
+_LINE_SENDER_COLON = re.compile(r"^(?:\*\*)?([^:\uff1a\n]{1,30}?)(?:\*\*)?[:\uff1a]\s*(.*)$")
+_PURE_SEPARATOR_RE = re.compile(r"^={4,}$")
+
+
+def _strip_bold(name: str) -> str:
+    s = name.strip()
+    if len(s) >= 4 and s.startswith("**") and s.endswith("**"):
+        return s[2:-2].strip()
+    return s
 
 
 def parse_text_lines(
-    lines: Iterable[str], target_names: Sequence[str], self_names: Sequence[str]
+    lines: Iterable[str],
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
     out: List[ChatMessage] = []
     current: Optional[ChatMessage] = None
     last_dt: Optional[datetime] = None
     last_epoch: Optional[float] = None
     last_ts_str = ""
+    last_has_time = False
+    pending_ts_only = False
+    known_other_senders: Set[str] = set()
     idx = 0
 
     def _flush_current() -> None:
@@ -529,28 +625,66 @@ def parse_text_lines(
     for raw_line in lines:
         line = raw_line.rstrip("\r\n")
         stripped = line.strip()
-        if not stripped or stripped.startswith("===="):
+        if not stripped or _PURE_SEPARATOR_RE.fullmatch(stripped):
             continue
 
-        # Case A: Timestamp first ("2026-08-01 10:00:00 Name" or "2026-08-01 10:00:00 Name: msg")
+        # Pure timestamp line followed by sender on next line
+        m_only_ts = _LINE_TS_ONLY.match(stripped)
+        if m_only_ts:
+            dt, epoch, ts_str, has_time = parse_timestamp(m_only_ts.group(1), display_tz=display_tz)
+            if dt is not None:
+                _flush_current()
+                last_dt, last_epoch, last_ts_str, last_has_time = dt, epoch, ts_str, has_time
+                pending_ts_only = True
+                continue
+
+        if pending_ts_only:
+            pending_ts_only = False
+            m_next = _LINE_SENDER_COLON.match(stripped)
+            if m_next:
+                s_cand, body = _strip_bold(m_next.group(1)), m_next.group(2).strip()
+                role = _classify_role(s_cand, "text", target_names, self_names)
+                if role == "other":
+                    known_other_senders.add(s_cand.lower())
+                current = ChatMessage(
+                    index=idx, timestamp=last_dt, epoch_sec=last_epoch, timestamp_str=last_ts_str,
+                    sender=s_cand, role=role, msg_type="text", text=body, has_time=last_has_time,
+                )
+                idx += 1
+                continue
+            s_cand = _strip_bold(stripped)
+            role = _classify_role(s_cand, "text", target_names, self_names)
+            if role == "other":
+                known_other_senders.add(s_cand.lower())
+            current = ChatMessage(
+                index=idx, timestamp=last_dt, epoch_sec=last_epoch, timestamp_str=last_ts_str,
+                sender=s_cand, role=role, msg_type="text", text="", has_time=last_has_time,
+            )
+            idx += 1
+            continue
+
+        # Case A: Timestamp first ("[ts] Name" or "ts Name: msg")
         m_ts = _LINE_TS_FIRST.match(stripped)
         if m_ts:
             _flush_current()
             ts_raw, rest = m_ts.groups()
-            dt, epoch, ts_str = parse_timestamp(ts_raw)
+            dt, epoch, ts_str, has_time = parse_timestamp(ts_raw, display_tz=display_tz)
             if dt:
-                last_dt, last_epoch, last_ts_str = dt, epoch, ts_str
+                last_dt, last_epoch, last_ts_str, last_has_time = dt, epoch, ts_str, has_time
 
             inline_body = ""
-            sender_part = rest.strip()
+            sender_part = _strip_bold(rest)
             m_rc = _LINE_SENDER_COLON.match(sender_part)
             if m_rc:
-                cand_sender, cand_body = m_rc.groups()
-                if _classify_role(cand_sender, "text", target_names, self_names) in {"target", "self"}:
-                    sender_part = cand_sender.strip()
-                    inline_body = cand_body.strip()
+                cand_sender, cand_body = _strip_bold(m_rc.group(1)), m_rc.group(2).strip()
+                role_cand = _classify_role(cand_sender, "text", target_names, self_names)
+                if role_cand in {"target", "self"} or (len(cand_sender) <= 20 and "://" not in cand_sender):
+                    sender_part = cand_sender
+                    inline_body = cand_body
 
             role = _classify_role(sender_part, "text", target_names, self_names)
+            if role == "other":
+                known_other_senders.add(sender_part.lower())
             current = ChatMessage(
                 index=idx,
                 timestamp=dt or last_dt,
@@ -560,57 +694,63 @@ def parse_text_lines(
                 role=role,
                 msg_type="text",
                 text=inline_body,
+                has_time=has_time if dt is not None else last_has_time,
             )
             idx += 1
             continue
 
-        # Case B: Sender first, timestamp second ("Name 2026-08-01 10:00:00")
+        # Case B: Sender first, timestamp second ("Name 2026-08-01 10:00:00") — always flush on third party too
         m_sf = _LINE_SENDER_FIRST_TS.match(stripped)
         if m_sf:
-            cand_sender, ts_raw = m_sf.groups()
+            cand_sender, ts_raw = _strip_bold(m_sf.group(1)), m_sf.group(2)
             role = _classify_role(cand_sender, "text", target_names, self_names)
-            if role in {"target", "self"}:
-                _flush_current()
-                dt, epoch, ts_str = parse_timestamp(ts_raw)
-                if dt:
-                    last_dt, last_epoch, last_ts_str = dt, epoch, ts_str
-                current = ChatMessage(
-                    index=idx,
-                    timestamp=dt or last_dt,
-                    epoch_sec=epoch if epoch is not None else last_epoch,
-                    timestamp_str=ts_str or last_ts_str,
-                    sender=cand_sender.strip(),
-                    role=role,
-                    msg_type="text",
-                    text="",
-                )
-                idx += 1
-                continue
+            _flush_current()
+            dt, epoch, ts_str, has_time = parse_timestamp(ts_raw, display_tz=display_tz)
+            if dt:
+                last_dt, last_epoch, last_ts_str, last_has_time = dt, epoch, ts_str, has_time
+            if role == "other":
+                known_other_senders.add(cand_sender.lower())
+            current = ChatMessage(
+                index=idx,
+                timestamp=dt or last_dt,
+                epoch_sec=epoch if epoch is not None else last_epoch,
+                timestamp_str=ts_str or last_ts_str,
+                sender=cand_sender,
+                role=role,
+                msg_type="text",
+                text="",
+                has_time=has_time if dt is not None else last_has_time,
+            )
+            idx += 1
+            continue
 
         # Case C: Standalone date/time heading (common in Markdown transcripts)
         if len(stripped) <= 32 and re.fullmatch(r"[#\s\d:/\-年月的日星期周]+", stripped):
-            dt_only, epoch_only, ts_only = parse_timestamp(stripped.lstrip("# ").strip())
+            dt_only, epoch_only, ts_only, has_time_only = parse_timestamp(
+                stripped.lstrip("# ").strip(), display_tz=display_tz
+            )
             if dt_only is not None:
                 _flush_current()
-                last_dt, last_epoch, last_ts_str = dt_only, epoch_only, ts_only
+                last_dt, last_epoch, last_ts_str, last_has_time = dt_only, epoch_only, ts_only, has_time_only
                 continue
 
-        # Case D: Inline "Sender: message" or "Sender：message" (supports multi-line continuation)
+        # Case D: Inline "Sender: message" / "**Sender**：" / empty body colon
         m_inline = _LINE_SENDER_COLON.match(stripped)
         if m_inline:
-            sender_cand, body = m_inline.groups()
+            sender_cand, body = _strip_bold(m_inline.group(1)), m_inline.group(2).strip()
             role = _classify_role(sender_cand, "text", target_names, self_names)
-            if role in {"target", "self"}:
+            if role in {"target", "self"} or sender_cand.lower() in known_other_senders:
                 _flush_current()
                 current = ChatMessage(
                     index=idx,
                     timestamp=last_dt,
                     epoch_sec=last_epoch,
                     timestamp_str=last_ts_str,
-                    sender=sender_cand.strip(),
+                    sender=sender_cand,
                     role=role,
                     msg_type="text",
-                    text=body.strip(),
+                    text=body,
+                    has_time=last_has_time,
                 )
                 idx += 1
                 continue
@@ -624,70 +764,102 @@ def parse_text_lines(
 
 
 def parse_html_chat(
-    path: Path, target_names: Sequence[str], self_names: Sequence[str]
+    path: Path,
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
-    raw = _read_text_auto(path)
+    raw = read_text_auto(path)
     extractor = _HTMLTextExtractor()
     extractor.feed(raw)
-    return parse_text_lines(extractor.get_lines(), target_names, self_names)
+    return parse_text_lines(extractor.get_lines(), target_names, self_names, display_tz=display_tz)
+
+
+def _decode_mime_payload(part: Any, fallback_bytes: bytes) -> str:
+    payload = part.get_payload(decode=True)
+    data = payload if payload else fallback_bytes
+    charset = part.get_content_charset()
+    for enc in ([charset] if charset else []) + ["utf-8", "gb18030"]:
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 def parse_mht_chat(
-    path: Path, target_names: Sequence[str], self_names: Sequence[str]
+    path: Path,
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
-    """Decode MIME multipart QQ MHT archives cleanly, skipping Base64 image blobs."""
+    """Decode MIME multipart QQ MHT archives cleanly, avoiding alternative duplication & Base64 blobs."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to read symlink file: {path}")
     raw_bytes = path.read_bytes()
     msg = email.message_from_bytes(raw_bytes)
     text_chunks: List[str] = []
 
+    def _collect_part(part: Any) -> None:
+        ctype = (part.get_content_type() or "").lower()
+        if part.is_multipart():
+            children = part.get_payload()
+            if not isinstance(children, list):
+                return
+            if ctype == "multipart/alternative":
+                # Pick text/html preferentially over text/plain to prevent message doubling.
+                html_parts = [c for c in children if (c.get_content_type() or "").lower() == "text/html"]
+                chosen = html_parts[:1] if html_parts else children[:1]
+                for c in chosen:
+                    _collect_part(c)
+                return
+            for c in children:
+                _collect_part(c)
+            return
+
+        if ctype not in {"text/html", "text/plain"}:
+            return
+        decoded = _decode_mime_payload(part, b"")
+        if not decoded:
+            return
+        if ctype == "text/html":
+            extractor = _HTMLTextExtractor()
+            extractor.feed(decoded)
+            text_chunks.extend(extractor.get_lines())
+        else:
+            text_chunks.extend(decoded.splitlines())
+
     if msg.is_multipart():
-        for part in msg.walk():
-            ctype = (part.get_content_type() or "").lower()
-            if ctype not in {"text/html", "text/plain"}:
-                continue
-            payload = part.get_payload(decode=True)
-            if not payload:
-                continue
-            charset = part.get_content_charset()
-            decoded = None
-            for enc in ([charset] if charset else []) + ["utf-8", "gb18030"]:
-                try:
-                    decoded = payload.decode(enc)
-                    break
-                except (LookupError, UnicodeDecodeError):
-                    continue
-            if decoded is None:
-                decoded = payload.decode("utf-8", errors="replace")
-            if ctype == "text/html":
-                extractor = _HTMLTextExtractor()
-                extractor.feed(decoded)
-                text_chunks.extend(extractor.get_lines())
-            else:
-                text_chunks.extend(decoded.splitlines())
+        _collect_part(msg)
     else:
-        payload = msg.get_payload(decode=True)
-        decoded = (payload or raw_bytes).decode("utf-8", errors="replace")
+        decoded = _decode_mime_payload(msg, raw_bytes)
         extractor = _HTMLTextExtractor()
         extractor.feed(decoded)
         text_chunks.extend(extractor.get_lines())
 
-    return parse_text_lines(text_chunks, target_names, self_names)
+    return parse_text_lines(text_chunks, target_names, self_names, display_tz=display_tz)
 
 
 def load_chat_file(
-    path: Path, target_names: Sequence[str], self_names: Sequence[str]
+    path: Path,
+    target_names: Sequence[str],
+    self_names: Sequence[str],
+    *,
+    display_tz: Optional[timezone] = None,
 ) -> List[ChatMessage]:
     fmt = detect_format(path)
     if fmt == "json":
-        return parse_json_chat(path, target_names, self_names)
+        return parse_json_chat(path, target_names, self_names, display_tz=display_tz)
     if fmt == "csv":
-        return parse_csv_chat(path, target_names, self_names)
+        return parse_csv_chat(path, target_names, self_names, display_tz=display_tz)
     if fmt == "html":
-        return parse_html_chat(path, target_names, self_names)
+        return parse_html_chat(path, target_names, self_names, display_tz=display_tz)
     if fmt == "mht":
-        return parse_mht_chat(path, target_names, self_names)
-    lines = _read_text_auto(path).splitlines()
-    return parse_text_lines(lines, target_names, self_names)
+        return parse_mht_chat(path, target_names, self_names, display_tz=display_tz)
+    lines = read_text_auto(path).splitlines()
+    return parse_text_lines(lines, target_names, self_names, display_tz=display_tz)
 
 
 # ─── Micro-Linguistic DNA Analytics ────────────────────────────────────────────
@@ -695,6 +867,7 @@ def load_chat_file(
 CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 EN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z']{1,}")
 PLACEHOLDER_RE = re.compile(r"\[[A-Z_]+_REDACTED\]")
+INTERNAL_CJK_SPACE_RE = re.compile(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]")
 EMOJI_RE = re.compile(
     r"[\U0001F300-\U0001F9FF\U00002600-\U000027BF\U0001FA70-\U0001FAFF]+"
 )
@@ -706,10 +879,14 @@ LAUGHTER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("嘿嘿", re.compile(r"嘿{2,}")),
     ("笑死/xswl", re.compile(r"(?i)(?:笑死|xswl)")),
     ("呵呵", re.compile(r"呵{2,}")),
-    ("lol/lmao/haha", re.compile(r"(?i)(?<![a-z])(?:lol|lmao|haha+)(?![a-z])")),
+    ("lol/lmao/haha", re.compile(r"(?i)(?<![a-z])(?:lol|lmao|(?:ha){2,})(?![a-z])")),
 )
 
 SINGLE_CHAR_PARTICLES = ("嗯", "哦", "噢", "啊", "呀", "吧", "呢", "嘛", "啦", "咯", "唉")
+_PARTICLE_REGEXES: Tuple[Tuple[str, re.Pattern[str]], ...] = tuple(
+    (ch, re.compile(rf"(?:^{ch}+$|{ch}(?:[\s\uff0c\u3002\uff01\uff1f!?~～…]|$))"))
+    for ch in SINGLE_CHAR_PARTICLES
+)
 MULTI_CHAR_PARTICLES = (
     "嗯嗯", "哦哦", "呜呜", "卧槽", "天哪", "真的", "其实", "感觉",
     "好吧", "行吧", "算了", "没事", "随便", "不知道", "无语", "离谱",
@@ -722,6 +899,10 @@ STOP_NGRAMS = {
     "一下", "一点", "有点", "真的", "自己", "我们", "你们", "他们",
     "不会", "不能", "不要", "知道", "看看", "这么", "那么", "这里", "那里",
     "的话", "东西", "地方", "问题", "意思", "一直", "比较", "非常", "特别",
+}
+EN_STOP_BIGRAMS = {
+    "i am", "you are", "it is", "this is", "that is", "in the", "on the",
+    "of the", "to the", "for the", "and i", "do not", "i have", "you have",
 }
 
 TENSION_KEYWORDS = (
@@ -738,10 +919,12 @@ WARM_KEYWORDS = (
 )
 
 BURST_MAX_GAP_SECONDS = 180.0
+_MAX_NGRAM_TABLE = 120_000
 
 
 def _clean_for_length(text: str) -> str:
-    return PLACEHOLDER_RE.sub("", text).strip()
+    stripped = PLACEHOLDER_RE.sub(" ", text)
+    return " ".join(stripped.split())
 
 
 def _percentile(sorted_vals: Sequence[int], p: float) -> float:
@@ -756,9 +939,8 @@ def _percentile(sorted_vals: Sequence[int], p: float) -> float:
 
 
 def _mine_catchphrases(texts: Sequence[str], top_k: int = 18) -> List[Tuple[str, int]]:
-    """Pure-stdlib Chinese 2-4 char & English bigram phrase miner."""
     ngram_counts: Counter[str] = Counter()
-    for text in texts:
+    for idx, text in enumerate(texts):
         cleaned = re.sub(r"\[[^\]]+\]", " ", text)
         seen_in_msg = set()
         for seg in CJK_SEQ_RE.findall(cleaned):
@@ -774,13 +956,17 @@ def _mine_catchphrases(texts: Sequence[str], top_k: int = 18) -> List[Tuple[str,
                         ngram_counts[gram] += 1
                         seen_in_msg.add(gram)
 
-        # Also mine English bigrams when English words are present
         en_words = [w.lower() for w in EN_WORD_RE.findall(cleaned)]
         for a, b in zip(en_words, en_words[1:]):
             gram = f"{a} {b}"
+            if gram in EN_STOP_BIGRAMS:
+                continue
             if gram not in seen_in_msg:
                 ngram_counts[gram] += 1
                 seen_in_msg.add(gram)
+
+        if idx > 0 and idx % 5000 == 0 and len(ngram_counts) > _MAX_NGRAM_TABLE:
+            ngram_counts = Counter({k: v for k, v in ngram_counts.items() if v >= 2})
 
     min_freq = max(3, len(texts) // 250)
     candidates = [(g, c) for g, c in ngram_counts.items() if c >= min_freq]
@@ -804,23 +990,24 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
     content_msgs = [m for m in messages if m.role in {"target", "self"}]
     target_msgs = [m for m in content_msgs if m.role == "target"]
     self_msgs = [m for m in content_msgs if m.role == "self"]
+    undated_count = sum(1 for m in content_msgs if m.epoch_sec is None)
 
-    # Pure typed text messages only (excludes voice STT transcripts so punctuation/length stay faithful)
     typed_texts = [_clean_for_length(m.text) for m in target_msgs if m.msg_type == "text" and _clean_for_length(m.text)]
     lengths = sorted(len(t) for t in typed_texts)
 
-    # Burst analysis: consecutive target messages within BURST_MAX_GAP_SECONDS
     bursts: List[int] = []
     run = 0
     last_target_epoch: Optional[float] = None
     for m in content_msgs:
         if m.role == "target":
-            if (
-                run > 0
-                and last_target_epoch is not None
-                and m.epoch_sec is not None
-                and (m.epoch_sec - last_target_epoch) > BURST_MAX_GAP_SECONDS
-            ):
+            if m.epoch_sec is None:
+                # Undated message breaks the burst without resetting the cross-day epoch anchor.
+                if run > 0:
+                    bursts.append(run)
+                bursts.append(1)
+                run = 0
+                continue
+            if run > 0 and last_target_epoch is not None and (m.epoch_sec - last_target_epoch) > BURST_MAX_GAP_SECONDS:
                 bursts.append(run)
                 run = 1
             else:
@@ -841,30 +1028,26 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
     }
 
     total_text_n = max(1, len(typed_texts))
-    ends_with_period = sum(1 for t in typed_texts if t.endswith("。"))
-    has_internal_space = sum(
-        1 for t in typed_texts if re.search(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]", t)
-    )
+    ends_with_period = sum(1 for t in typed_texts if t.endswith("。") or (t.endswith(".") and not t.endswith("...")))
+    has_internal_space = sum(1 for t in typed_texts if INTERNAL_CJK_SPACE_RE.search(t))
     short_1_3_chars = sum(1 for t in typed_texts if 1 <= len(t) <= 3)
 
     joined_text = "\n".join(typed_texts)
+    ellipsis_dots = joined_text.count("...")
+    joined_no_ellipsis = joined_text.replace("...", "")
     punct_counts = {
-        "句号(。)": joined_text.count("。"),
-        "逗号(，)": joined_text.count("，"),
+        "句号(。/.)": joined_no_ellipsis.count("。") + joined_no_ellipsis.count("."),
+        "逗号(，/,)": joined_text.count("，") + joined_text.count(","),
         "问号(？/?)": joined_text.count("？") + joined_text.count("?"),
         "叹号(！/!)": joined_text.count("！") + joined_text.count("!"),
-        "省略号(…/...)": joined_text.count("…") + joined_text.count("..."),
+        "省略号(…/...)": joined_text.count("…") + ellipsis_dots,
         "波浪号(～/~)": joined_text.count("～") + joined_text.count("~"),
     }
 
-    laughter_counts = {
-        label: len(pat.findall(joined_text)) for label, pat in LAUGHTER_PATTERNS
-    }
+    laughter_counts = {label: len(pat.findall(joined_text)) for label, pat in LAUGHTER_PATTERNS}
 
-    # Count particles cleanly: single-char particles only when standalone or clause-final
     particle_counts: Dict[str, int] = {}
-    for ch in SINGLE_CHAR_PARTICLES:
-        pat = re.compile(rf"(?:^{ch}+$|{ch}(?:[\s\uff0c\u3002\uff01\uff1f!?~～…]|$))")
+    for ch, pat in _PARTICLE_REGEXES:
         cnt = sum(1 for t in typed_texts if pat.search(t))
         if cnt > 0:
             particle_counts[ch] = cnt
@@ -873,27 +1056,24 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
         if cnt > 0:
             particle_counts[tok] = cnt
     top_particles = sorted(particle_counts.items(), key=lambda x: -x[1])[:15]
-
     emojis = Counter(EMOJI_RE.findall(joined_text)).most_common(12)
 
-    # Time-of-day distribution & conversation initiator stats
     hour_buckets = {"late_night_00_05": 0, "morning_06_11": 0, "afternoon_12_17": 0, "evening_18_23": 0}
     target_initiations = 0
     self_initiations = 0
     prev_epoch: Optional[float] = None
 
     for m in content_msgs:
-        if m.timestamp is not None:
-            if m.role == "target":
-                h = m.timestamp.hour
-                if 0 <= h <= 5:
-                    hour_buckets["late_night_00_05"] += 1
-                elif 6 <= h <= 11:
-                    hour_buckets["morning_06_11"] += 1
-                elif 12 <= h <= 17:
-                    hour_buckets["afternoon_12_17"] += 1
-                else:
-                    hour_buckets["evening_18_23"] += 1
+        if m.timestamp is not None and m.has_time and m.role == "target":
+            h = m.timestamp.hour
+            if 0 <= h <= 5:
+                hour_buckets["late_night_00_05"] += 1
+            elif 6 <= h <= 11:
+                hour_buckets["morning_06_11"] += 1
+            elif 12 <= h <= 17:
+                hour_buckets["afternoon_12_17"] += 1
+            else:
+                hour_buckets["evening_18_23"] += 1
 
         if m.epoch_sec is not None:
             if prev_epoch is None or (m.epoch_sec - prev_epoch) >= 180 * 60:
@@ -908,7 +1088,6 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
     sticker_notes = [m.media_note for m in target_msgs if m.msg_type == "sticker" and m.media_note]
     sticker_keywords = _mine_catchphrases(sticker_notes, top_k=10) if sticker_notes else []
 
-    # Include voice transcripts (text only, excluding tone annotation) in spoken catchphrase mining
     spoken_texts = list(typed_texts)
     for m in target_msgs:
         if m.msg_type == "voice" and m.media_note.startswith("[语音] "):
@@ -916,8 +1095,7 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
             if spoken:
                 spoken_texts.append(spoken)
 
-    # Phase evolution (split chronologically into 3 buckets)
-    dated_content = [m for m in content_msgs if m.timestamp is not None]
+    dated_content = [m for m in content_msgs if m.timestamp is not None and m.has_time]
     phases: List[Dict[str, Any]] = []
     if len(dated_content) >= 30:
         chunk_size = len(dated_content) // 3
@@ -926,7 +1104,7 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
             part = dated_content[i * chunk_size : (i + 1) * chunk_size if i < 2 else len(dated_content)]
             p_target = [m for m in part if m.role == "target"]
             p_texts = [_clean_for_length(m.text) for m in p_target if m.msg_type == "text" and _clean_for_length(m.text)]
-            p_night = sum(1 for m in p_target if m.timestamp and 0 <= m.timestamp.hour <= 5)
+            p_night = sum(1 for m in p_target if m.timestamp and m.has_time and 0 <= m.timestamp.hour <= 5)
             phases.append(
                 {
                     "phase": label,
@@ -948,6 +1126,7 @@ def compute_linguistic_dna(messages: Sequence[ChatMessage]) -> Dict[str, Any]:
             "total_content_messages": len(content_msgs),
             "target_messages": len(target_msgs),
             "self_messages": len(self_msgs),
+            "undated_messages": undated_count,
             "target_share_pct": round(100.0 * len(target_msgs) / max(1, len(content_msgs)), 1),
             "first_timestamp": dated_all[0] if dated_all else "",
             "last_timestamp": dated_all[-1] if dated_all else "",
@@ -1026,6 +1205,7 @@ def sample_stratified_dialogues(
     messages: Sequence[ChatMessage],
     max_per_category: int = 3,
 ) -> Dict[str, List[List[ChatMessage]]]:
+    cap = max(1, int(max_per_category))
     sessions = _split_sessions(messages)
     if not sessions:
         return {}
@@ -1034,10 +1214,7 @@ def sample_stratified_dialogues(
 
     def _overlaps(win: Sequence[ChatMessage]) -> bool:
         lo, hi = win[0].index, win[-1].index
-        for a, b in used_ranges:
-            if not (hi < a or lo > b):
-                return True
-        return False
+        return any(not (hi < a or lo > b) for a, b in used_ranges)
 
     def _claim(win: Sequence[ChatMessage]) -> bool:
         if not win or _overlaps(win):
@@ -1054,7 +1231,6 @@ def sample_stratified_dialogues(
 
     total_sessions = len(sessions)
     for s_idx, sess in enumerate(sessions):
-        # Allow 2-3 message sessions so short cold/brush-off exchanges are preserved
         if len(sess) < 2:
             continue
         phase_bucket = min(2, (s_idx * 3) // max(1, total_sessions))
@@ -1070,21 +1246,18 @@ def sample_stratified_dialogues(
             semantic_text = m.text or m.media_note
             sem_low = semantic_text.lower()
             if m.role == "target":
-                if (
-                    run > 0
-                    and last_target_epoch is not None
-                    and m.epoch_sec is not None
-                    and (m.epoch_sec - last_target_epoch) > BURST_MAX_GAP_SECONDS
-                ):
+                if m.epoch_sec is None:
+                    run = 1
+                elif run > 0 and last_target_epoch is not None and (m.epoch_sec - last_target_epoch) > BURST_MAX_GAP_SECONDS:
                     run = 1
                 else:
                     run += 1
-                last_target_epoch = m.epoch_sec
+                if m.epoch_sec is not None:
+                    last_target_epoch = m.epoch_sec
             else:
                 run = 0
                 last_target_epoch = None
 
-            # High-tension / conflict / cold short reply
             t_score = 0.0
             if m.role == "target" and semantic_text:
                 for kw in TENSION_KEYWORDS:
@@ -1099,7 +1272,6 @@ def sample_stratified_dialogues(
                 if _window_has_both_sides(win):
                     tension_cands.append((t_score, win))
 
-            # Warmth / affection / vulnerability
             w_score = 0.0
             if m.role == "target" and semantic_text:
                 for kw in WARM_KEYWORDS:
@@ -1112,20 +1284,17 @@ def sample_stratified_dialogues(
                 if _window_has_both_sides(win):
                     warm_cands.append((w_score, win))
 
-            # Late-night conversations (23:00 - 05:00)
-            if m.timestamp and (m.timestamp.hour >= 23 or m.timestamp.hour <= 5) and m.role == "target" and len(semantic_text) >= 6:
+            if m.timestamp and m.has_time and (m.timestamp.hour >= 23 or m.timestamp.hour <= 5) and m.role == "target" and len(semantic_text) >= 6:
                 win = _extract_window(sess, i, radius=4)
                 if _window_has_both_sides(win):
                     night_score = sum(len(x.text or x.media_note) for x in win if x.role == "target") / 10.0
                     night_cands.append((night_score, win))
 
-            # True rapid burst sharing (4+ messages within 3 min each)
             if run >= 4:
                 win = _extract_window(sess, i, radius=4)
                 if _window_has_both_sides(win):
                     burst_cands.append((float(run), win))
 
-            # Sticker / voice / video rich exchange
             if m.role == "target" and m.msg_type in {"sticker", "voice", "video"} and m.media_note:
                 win = _extract_window(sess, i, radius=3)
                 if _window_has_both_sides(win):
@@ -1141,25 +1310,32 @@ def sample_stratified_dialogues(
                 break
         return picked
 
+    secondary_cap = min(cap, max(1, cap - 1)) if cap > 1 else 1
     sampled: Dict[str, List[List[ChatMessage]]] = {}
-    sampled["conflict_and_tension"] = _pick_top(tension_cands, max_per_category)
-    sampled["late_night"] = _pick_top(night_cands, max_per_category)
-    sampled["warmth_and_care"] = _pick_top(warm_cands, max_per_category)
-    sampled["high_burst_sharing"] = _pick_top(burst_cands, max_per_category)
-    sampled["multimedia_and_stickers"] = _pick_top(media_cands, max(2, max_per_category - 1))
+    sampled["conflict_and_tension"] = _pick_top(tension_cands, cap)
+    sampled["late_night"] = _pick_top(night_cands, cap)
+    sampled["warmth_and_care"] = _pick_top(warm_cands, cap)
+    sampled["high_burst_sharing"] = _pick_top(burst_cands, cap)
+    sampled["multimedia_and_stickers"] = _pick_top(media_cands, secondary_cap)
 
     phase_names = ("phase_early_casual", "phase_mid_casual", "phase_late_casual")
     for p_name, bucket in zip(phase_names, casual_by_phase):
         picked: List[List[ChatMessage]] = []
-        step = max(1, len(bucket) // max(1, max_per_category))
+        step = max(1, len(bucket) // cap)
         for win in bucket[::step]:
             if _claim(win):
                 picked.append(win)
-            if len(picked) >= max(2, max_per_category - 1):
+            if len(picked) >= secondary_cap:
                 break
         sampled[p_name] = picked
 
-    return {k: v for k, v in sampled.items() if v}
+    sampled = {k: v for k, v in sampled.items() if v}
+    if not sampled:
+        # Short-dialogue fallback slice so Section 5 is not blank on tiny corpora
+        fallback = [m for m in messages if m.role in {"target", "self"}][:12]
+        if fallback:
+            sampled["short_dialogue_sample"] = [fallback]
+    return sampled
 
 
 # ─── Report Rendering ──────────────────────────────────────────────────────────
@@ -1173,7 +1349,20 @@ CATEGORY_LABELS = {
     "warmth_and_care": "温柔 / 关心 / 积极互动切片",
     "high_burst_sharing": "高分享欲 / 连发气泡切片",
     "multimedia_and_stickers": "表情包 / 语音 / 视频互动切片",
+    "short_dialogue_sample": "短对话兜底切片",
 }
+
+
+def _safe_header_field(val: str) -> str:
+    return _escape_fences(" ".join(str(val).split()))
+
+
+def _format_multiline_speaker_line(speaker: str, body: str) -> List[str]:
+    clean_lines = _escape_fences(body).splitlines() or [body]
+    out = [f"{speaker}: {clean_lines[0]}"]
+    for cont in clean_lines[1:]:
+        out.append(f"{speaker}: {cont}")
+    return out
 
 
 def render_analysis_markdown(
@@ -1189,28 +1378,37 @@ def render_analysis_markdown(
     ps = stats["punctuation_and_style"]
     mt = stats["multimedia_and_time"]
 
+    safe_target = _safe_header_field(target_alias) or "TA"
+    safe_self = _safe_header_field(self_alias) or "我"
+    sec = 1
+
     lines: List[str] = [
-        f"# 离线微语言指纹与分层对话采样包 — {target_alias}",
+        f"# 离线微语言指纹与分层对话采样包 — {safe_target}",
         "",
-        "> 本文件由纯本地零网络脚本生成，已自动执行 URL 与敏感隐私脱敏。",
+        "> 本文件由纯本地零网络脚本生成，已自动执行 URL 与敏感隐私尽力脱敏（导出前仍请人工复核）。",
         "",
-        "## 1. 全量盘面概览",
-        f"- 有效双向消息总数：{ov['total_content_messages']} 条（{target_alias}：{ov['target_messages']} 条 [{ov['target_share_pct']}%] / {self_alias}：{ov['self_messages']} 条）",
+        f"## {sec}. 全量盘面概览",
+        f"- 有效双向消息总数：{ov['total_content_messages']} 条（{safe_target}：{ov['target_messages']} 条 [{ov['target_share_pct']}%] / {safe_self}：{ov['self_messages']} 条）",
+        f"- 无时间戳消息数：{ov.get('undated_messages', 0)} 条",
         f"- 时间跨度：`{ov['first_timestamp'] or '未知'}` — `{ov['last_timestamp'] or '未知'}`",
-        f"- 主动开启新话题（间隔≥3小时）：{target_alias} {ov['target_initiations']} 次（{ov['target_initiation_pct']}%） / {self_alias} {ov['self_initiations']} 次",
-        f"- 推荐蒸馏模式：`{ov.get('recommended_distillation_mode', 'direct_full')}`（>1500 条强烈建议使用 `--full-chunks-dir` 启用 100% 全量无缝分卷 Map-Reduce 精读）",
+        f"- 主动开启新话题（间隔≥3小时）：{safe_target} {ov['target_initiations']} 次（{ov['target_initiation_pct']}%） / {safe_self} {ov['self_initiations']} 次",
+        f"- 推荐蒸馏模式：`{ov.get('recommended_distillation_mode', 'direct_full')}`（>1500 条强烈建议使用 `--full-chunks-dir` 启用全量无缝分卷 Map-Reduce 精读）",
         f"- 隐私脱敏统计：{json.dumps(redaction_summary, ensure_ascii=False) if redaction_summary else '未检出需打码项'}",
         "",
-        "## 2. 气泡拆句与微语言 DNA（去 AI 味核心参数，仅统计纯打字消息）",
+    ]
+    sec += 1
+    lines.extend([
+        f"## {sec}. 气泡拆句与微语言 DNA（仅统计纯打字消息）",
         f"- **真实连发节奏（间隔≤3分钟）**：共 {bl['total_turns']} 轮发言，平均每轮连发 **{bl['avg_msgs_per_turn']} 条**（最高连发 {bl['max_burst']} 条）",
         f"  - 单条即止：{bl['burst_distribution']['single_1']} 轮｜2–3 条连发：{bl['burst_distribution']['short_2_3']} 轮｜4+ 条连发：{bl['burst_distribution']['multi_4_plus']} 轮",
         f"- **单条字数分布**：P25={bl['char_p25']} 字｜中位数={bl['char_median']} 字｜P75={bl['char_p75']} 字｜P90={bl['char_p90']} 字｜极短句(1–3字)占比 **{bl['short_1_3_char_pct']}%**",
         f"- **句尾句号率**：**{ps['ends_with_period_pct']}%**（若极低，则平时绝不要用句号，句号仅用于冷淡/严肃）",
-        f"- **空格断句率**：{ps['space_separated_pct']}%",
+        f"- **空格断句率（仅针对中文相邻字间空格）**：{ps['space_separated_pct']}%",
         f"- **标点计数**：{json.dumps(ps['punctuation_counts'], ensure_ascii=False)}",
         f"- **笑声指纹**：{json.dumps(ps['laughter_counts'], ensure_ascii=False) if ps['laughter_counts'] else '极少文字笑声'}",
         "",
-    ]
+    ])
+    sec += 1
 
     if ps["top_particles"]:
         parts = "、".join(f"`{w}`({c})" for w, c in ps["top_particles"])
@@ -1222,45 +1420,46 @@ def render_analysis_markdown(
         emjs = "、".join(f"{e}({c})" for e, c in ps["top_emojis"])
         lines.append(f"- **高频 Emoji**：{emjs}")
 
-    lines.extend(
-        [
-            "",
-            "## 3. 多媒体表达与活跃时段",
-            f"- 消息类型分布：{json.dumps(mt['message_types'], ensure_ascii=False)}",
-            f"- 引用回复次数：{mt['quote_reply_count']}",
-            f"- 活跃时段分布（{target_alias}）：{json.dumps(mt['hour_buckets'], ensure_ascii=False)}",
-        ]
-    )
+    lines.extend([
+        "",
+        f"## {sec}. 多媒体表达与活跃时段",
+        f"- 消息类型分布：{json.dumps(mt['message_types'], ensure_ascii=False)}",
+        f"- 引用回复次数：{mt['quote_reply_count']}",
+        f"- 活跃时段分布（{safe_target}，仅含精确时分消息）：{json.dumps(mt['hour_buckets'], ensure_ascii=False)}",
+    ])
+    sec += 1
     if mt["sticker_style_keywords"]:
         sk = "、".join(f"`{w}`({c})" for w, c in mt["sticker_style_keywords"])
         lines.append(f"- 表情包常见语义风格词：{sk}")
 
     if stats["phases"]:
-        lines.extend(
-            [
-                "",
-                "## 4. 关系三阶段趋势演变",
-                "| 阶段 | 时间范围 | 总条数 | 对方占比 | 对方平均字数 | 深夜占比 |",
-                "| :--- | :--- | ---: | ---: | ---: | ---: |",
-            ]
-        )
+        lines.extend([
+            "",
+            f"## {sec}. 关系三阶段趋势演变",
+            "| 阶段 | 时间范围 | 总条数 | 对方占比 | 对方平均字数 | 深夜占比 |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: |",
+        ])
+        sec += 1
         for ph in stats["phases"]:
             lines.append(
                 f"| {ph['phase']} | {ph['start']} ~ {ph['end']} | {ph['total_msgs']} "
                 f"| {ph['target_ratio_pct']}% | {ph['avg_chars']} | {ph['late_night_pct']}% |"
             )
 
-    lines.extend(["", "## 5. 脱敏分层双向对话切片（用于提取真实语感与 Few-Shot 锚点）", ""])
+    lines.extend(["", f"## {sec}. 脱敏分层双向对话切片（用于提取真实语感与 Few-Shot 锚点）", ""])
+    if not sampled:
+        lines.append("> 未提取到双向有效对话切片，请检查 `--target` / `--self-name` 是否匹配聊天记录发送者名称。")
+        lines.append("")
     for cat_key, windows in sampled.items():
         title = CATEGORY_LABELS.get(cat_key, cat_key)
         lines.append(f"### {title}")
         lines.append("")
         for idx, win in enumerate(windows, 1):
-            ts_head = win[0].timestamp_str or "无时间戳"
+            ts_head = _safe_header_field(win[0].timestamp_str) or "无时间戳"
             lines.append(f"#### 切片 {idx}（{ts_head}）")
             lines.append("```text")
             for m in win:
-                speaker = target_alias if m.role == "target" else self_alias
+                speaker = safe_target if m.role == "target" else safe_self
                 body_parts: List[str] = []
                 if m.quote_text:
                     body_parts.append(f"[引用: {m.quote_text}]")
@@ -1269,7 +1468,7 @@ def render_analysis_markdown(
                 if m.media_note and (not m.text or m.media_note not in m.text):
                     body_parts.append(m.media_note)
                 body = " ".join(body_parts).strip() or f"[{m.msg_type}]"
-                lines.append(f"{speaker}: {_escape_fences(body)}")
+                lines.extend(_format_multiline_speaker_line(speaker, body))
             lines.append("```")
             lines.append("")
 
@@ -1277,11 +1476,9 @@ def render_analysis_markdown(
 
 
 def _merge_chronologically(batches: Sequence[List[ChatMessage]]) -> List[ChatMessage]:
-    """Merge multi-file message batches stably without pushing undated lines to the front."""
     tagged: List[Tuple[int, ChatMessage]] = []
     seq = 0
     for batch in batches:
-        # Propagate nearest preceding epoch within the same file for undated continuation messages
         carried_epoch: Optional[float] = None
         for msg in batch:
             if msg.epoch_sec is not None:
@@ -1293,7 +1490,6 @@ def _merge_chronologically(batches: Sequence[List[ChatMessage]]) -> List[ChatMes
 
     dated_items = [(s, m) for s, m in tagged if m.epoch_sec is not None]
     if len(dated_items) >= len(tagged) // 2 and dated_items:
-        # Undated messages stay at the tail in original order rather than polluting early phase
         max_epoch = max(m.epoch_sec or 0.0 for _, m in dated_items) + 1.0
         tagged.sort(key=lambda pair: (pair[1].epoch_sec if pair[1].epoch_sec is not None else max_epoch, pair[0]))
 
@@ -1308,11 +1504,9 @@ SYSTEM_EVENT_CUES = ("撤回", "通话", "朋友", "验证", "拍了拍", "红�
 
 
 def _assert_safe_output_dir(path: Path) -> None:
-    """Reject symlinked directories anywhere along the target chain."""
-    cur = path
-    for candidate in (cur, *cur.parents):
-        if candidate.exists() and candidate.is_symlink():
-            raise ValueError(f"Refusing to write through symlinked path: {candidate}")
+    """Reject symlink at target directory itself (never ascends to system /var)."""
+    if path.exists() and path.is_symlink():
+        raise ValueError(f"Refusing to write through symlinked path: {path}")
 
 
 def _format_message_body(m: ChatMessage) -> str:
@@ -1329,6 +1523,23 @@ def _format_message_body(m: ChatMessage) -> str:
     return _escape_fences(" ".join(body_parts).strip() or f"[{m.msg_type}]")
 
 
+def _load_previous_manifest_files(chunks_dir: Path) -> Set[str]:
+    manifest_path = chunks_dir / "chunks_manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return set()
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("chunks"), list):
+            return {
+                str(c["file"])
+                for c in data["chunks"]
+                if isinstance(c, dict) and isinstance(c.get("file"), str) and "/" not in c["file"] and "\\" not in c["file"]
+            }
+    except (OSError, json.JSONDecodeError):
+        pass
+    return set()
+
+
 def export_full_chunks(
     messages: Sequence[ChatMessage],
     chunks_dir: Path,
@@ -1338,15 +1549,12 @@ def export_full_chunks(
     chunk_max_msgs: int = 1200,
     chunk_max_chars: int = 28000,
 ) -> Dict[str, Any]:
-    """Export 100% of redacted dialogue chronologically into continuous chunks for Map-Reduce.
-
-    Splits preferentially at natural conversation boundaries (>=30 min silence)
-    and verifies exact 100% content-message coverage in ``chunks_manifest.json``.
-    """
+    """Export redacted dialogue chronologically into continuous chunks using safe write-then-prune."""
     _assert_safe_output_dir(chunks_dir)
-    chunks_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(chunks_dir)
+    chunks_resolved = chunks_dir.resolve()
+    previous_files = _load_previous_manifest_files(chunks_resolved)
 
-    # Keep every target/self message plus meaningful system cues (calls/recalls/friend notices)
     stream: List[ChatMessage] = []
     for m in messages:
         if m.role in {"target", "self"}:
@@ -1399,56 +1607,45 @@ def export_full_chunks(
     if cur_group:
         chunk_groups.append(cur_group)
 
-    # Remove stale numbered chunk files from previous runs if chunk count shrunk
-    expected_names = {f"chunk_{i:02d}.md" for i in range(1, len(chunk_groups) + 1)}
-    for existing in chunks_dir.iterdir():
-        if (
-            not existing.is_symlink()
-            and existing.is_file()
-            and re.fullmatch(r"chunk_\d+\.md", existing.name)
-            and existing.name not in expected_names
-        ):
-            existing.unlink()
+    safe_target = _safe_header_field(target_alias) or "TA"
+    safe_self = _safe_header_field(self_alias) or "我"
+    pad_width = max(2, len(str(len(chunk_groups))))
 
     manifest_chunks: List[Dict[str, Any]] = []
+    written_names: Set[str] = set()
     written_content = 0
 
     for idx, grp in enumerate(chunk_groups, 1):
-        fname = f"chunk_{idx:02d}.md"
-        fpath = chunks_dir / fname
-        if fpath.exists() and fpath.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlinked chunk file: {fpath}")
+        fname = f"chunk_{idx:0{pad_width}d}.md"
+        fpath = chunks_resolved / fname
 
         content_in_grp = [m for m in grp if m.role in {"target", "self"}]
         target_n = sum(1 for m in content_in_grp if m.role == "target")
         self_n = sum(1 for m in content_in_grp if m.role == "self")
-        dated = [m.timestamp_str for m in grp if m.timestamp_str]
+        dated = [_safe_header_field(m.timestamp_str) for m in grp if m.timestamp_str]
         start_ts = dated[0] if dated else ""
         end_ts = dated[-1] if dated else ""
 
         lines: List[str] = [
-            f"# 全量脱敏对话分卷 {idx:02d} / {len(chunk_groups):02d} — {target_alias}",
-            f"> 时间范围：`{start_ts or '未知'}` ~ `{end_ts or '未知'}`｜有效双向消息：{len(content_in_grp)} 条（{target_alias} {target_n} / {self_alias} {self_n}）",
+            f"# 全量脱敏对话分卷 {idx:0{pad_width}d} / {len(chunk_groups):0{pad_width}d} — {safe_target}",
+            f"> 时间范围：`{start_ts or '未知'}` ~ `{end_ts or '未知'}`｜有效双向消息：{len(content_in_grp)} 条（{safe_target} {target_n} / {safe_self} {self_n}）",
             "",
             "```text",
         ]
         last_ts_header = ""
         for m in grp:
-            if m.timestamp_str and m.timestamp_str != last_ts_header:
-                lines.append(f"--- {m.timestamp_str} ---")
-                last_ts_header = m.timestamp_str
-            if m.role == "target":
-                speaker = target_alias
-            elif m.role == "self":
-                speaker = self_alias
-            else:
-                speaker = "[系统]"
+            clean_ts = _safe_header_field(m.timestamp_str)
+            if clean_ts and clean_ts != last_ts_header:
+                lines.append(f"--- {clean_ts} ---")
+                last_ts_header = clean_ts
+            speaker = safe_target if m.role == "target" else (safe_self if m.role == "self" else "[系统]")
             lines.append(f"{speaker}: {_format_message_body(m)}")
         lines.append("```")
         lines.append("")
 
         chunk_text = "\n".join(lines)
-        fpath.write_text(chunk_text, encoding="utf-8")
+        atomic_write_text(chunks_resolved, fpath, chunk_text, private_mode=True)
+        written_names.add(fname)
         written_content += len(content_in_grp)
         manifest_chunks.append(
             {
@@ -1469,19 +1666,61 @@ def export_full_chunks(
         )
 
     manifest: Dict[str, Any] = {
-        "target_alias": target_alias,
-        "self_alias": self_alias,
+        "target_alias": safe_target,
+        "self_alias": safe_self,
         "total_content_messages": total_content,
         "written_content_messages": written_content,
         "coverage_pct": 100.0 if total_content > 0 else 0.0,
         "total_chunks": len(manifest_chunks),
         "chunks": manifest_chunks,
     }
-    manifest_path = chunks_dir / "chunks_manifest.json"
-    if manifest_path.exists() and manifest_path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlinked manifest: {manifest_path}")
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(
+        chunks_resolved,
+        chunks_resolved / "chunks_manifest.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        private_mode=True,
+    )
+
+    # Write-then-prune: remove ONLY stale chunks recorded in the previous chunks_manifest.json
+    # (never delete unrelated user files like chunk_99.md).
+    if total_content > 0:
+        for old_name in previous_files - written_names:
+            old_path = chunks_resolved / old_name
+            if old_path.is_file() and not old_path.is_symlink():
+                try:
+                    old_path.unlink()
+                except OSError:
+                    pass
     return manifest
+
+
+def _check_path_overlaps(
+    input_paths: Sequence[Path],
+    output_md: Path,
+    output_json: Optional[Path],
+    chunks_dir: Optional[Path],
+) -> None:
+    resolved_inputs = [p.resolve() for p in input_paths]
+    out_md_r = output_md.resolve()
+    outputs: List[Tuple[str, Path]] = [("--output", out_md_r)]
+    if output_json is not None:
+        outputs.append(("--json-out", output_json.resolve()))
+
+    for label, out_p in outputs:
+        for inp_p in resolved_inputs:
+            if out_p == inp_p:
+                raise ValueError(f"{label} must not equal --input file: {inp_p}")
+    if output_json is not None and out_md_r == output_json.resolve():
+        raise ValueError("--output and --json-out must point to different files")
+
+    if chunks_dir is not None:
+        c_dir = chunks_dir.resolve()
+        for inp_p in resolved_inputs:
+            if inp_p == c_dir or c_dir in inp_p.parents:
+                raise ValueError(f"--full-chunks-dir must not contain --input file: {inp_p}")
+        for label, out_p in outputs:
+            if out_p == c_dir or c_dir in out_p.parents:
+                raise ValueError(f"--full-chunks-dir must not overlap {label}: {out_p}")
 
 
 def run_analysis(
@@ -1496,8 +1735,9 @@ def run_analysis(
     full_chunks_dir: Optional[Path] = None,
     chunk_max_msgs: int = 1200,
     chunk_max_chars: int = 28000,
+    display_tz: Optional[timezone] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    batches = [load_chat_file(p, target_names, self_names) for p in inputs]
+    batches = [load_chat_file(p, target_names, self_names, display_tz=display_tz) for p in inputs]
     all_messages = _merge_chronologically(batches)
 
     alias_map: Dict[str, str] = {}
@@ -1510,8 +1750,15 @@ def run_analysis(
     if extra_redact_names:
         alias_map.update(extra_redact_names)
 
+    safe_target_alias, _ = redact_text(_safe_header_field(alias_target), alias_map=extra_redact_names)
+    safe_self_alias, _ = redact_text(_safe_header_field(alias_self), alias_map=extra_redact_names)
+
     redaction_totals: Counter[str] = Counter()
     for msg in all_messages:
+        if msg.timestamp_str:
+            clean_ts, cnt = redact_text(_safe_header_field(msg.timestamp_str), alias_map=alias_map)
+            msg.timestamp_str = clean_ts
+            redaction_totals.update(cnt)
         if msg.text:
             msg.text, cnt = redact_text(msg.text, alias_map=alias_map)
             redaction_totals.update(cnt)
@@ -1523,30 +1770,38 @@ def run_analysis(
             redaction_totals.update(cnt)
 
     stats = compute_linguistic_dna(all_messages)
+    detected_senders = Counter(m.sender for m in all_messages if m.sender)
+    stats["_detected_top_senders"] = detected_senders.most_common(10)
+
     if full_chunks_dir is not None:
         manifest = export_full_chunks(
             all_messages,
             full_chunks_dir,
-            target_alias=alias_target,
-            self_alias=alias_self,
+            target_alias=safe_target_alias,
+            self_alias=safe_self_alias,
             chunk_max_msgs=chunk_max_msgs,
             chunk_max_chars=chunk_max_chars,
         )
+        # Store relative directory name only (never leak absolute host paths into stats JSON)
         stats["full_chunks"] = {
-            "dir": str(full_chunks_dir),
+            "dir_name": full_chunks_dir.name,
             "total_chunks": manifest["total_chunks"],
             "coverage_pct": manifest["coverage_pct"],
-            "manifest": str(full_chunks_dir / "chunks_manifest.json"),
+            "manifest_file": "chunks_manifest.json",
         }
 
     sampled = sample_stratified_dialogues(all_messages, max_per_category=max_per_category)
     md = render_analysis_markdown(
         stats,
         sampled,
-        target_alias=alias_target,
-        self_alias=alias_self,
+        target_alias=safe_target_alias,
+        self_alias=safe_self_alias,
         redaction_summary=dict(redaction_totals),
     )
+    stats.pop("_detected_top_senders", None)
+    stats["effective_target_names"] = list(target_names)
+    stats["effective_self_names"] = list(self_names)
+    stats["_internal_senders_for_diag"] = detected_senders.most_common(10)
     return stats, md
 
 
@@ -1554,6 +1809,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Offline multi-format chat analyzer with built-in PII/URL redaction"
     )
+    parser.add_argument("--version", action="version", version=f"chat_analyzer {ANALYZER_VERSION}")
     parser.add_argument(
         "--input",
         action="append",
@@ -1582,6 +1838,7 @@ def main() -> None:
     )
     parser.add_argument("--output", required=True, help="Output Markdown bundle path")
     parser.add_argument("--json-out", help="Optional JSON stats output path")
+    parser.add_argument("--display-tz", help="Optional display timezone offset (e.g. UTC, +08:00)")
     parser.add_argument(
         "--max-per-category",
         type=int,
@@ -1590,7 +1847,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--full-chunks-dir",
-        help="Optional directory to export 100%% lossless chronological redacted chunks for full Map-Reduce distillation",
+        help="Optional directory to export lossless chronological redacted chunks for Map-Reduce",
     )
     parser.add_argument(
         "--chunk-max-msgs",
@@ -1616,12 +1873,18 @@ def main() -> None:
 
     input_paths = [Path(p).expanduser() for p in args.input]
     for p in input_paths:
-        if not p.is_file():
-            print(f"error: input file not found: {p}", file=sys.stderr)
+        if p.is_symlink() or not p.is_file():
+            print(f"error: input file not found or is a symlink: {p}", file=sys.stderr)
             sys.exit(1)
 
+    out_md = Path(args.output).expanduser()
+    out_json = Path(args.json_out).expanduser() if args.json_out else None
+    chunks_dir = Path(args.full_chunks_dir).expanduser() if args.full_chunks_dir else None
+
     try:
-        chunks_dir = Path(args.full_chunks_dir).expanduser() if args.full_chunks_dir else None
+        display_tz = _parse_display_tz(args.display_tz)
+        _check_path_overlaps(input_paths, out_md, out_json, chunks_dir)
+
         stats, md = run_analysis(
             input_paths,
             args.target,
@@ -1633,22 +1896,36 @@ def main() -> None:
             full_chunks_dir=chunks_dir,
             chunk_max_msgs=max(50, args.chunk_max_msgs),
             chunk_max_chars=max(2000, args.chunk_max_chars),
+            display_tz=display_tz,
         )
 
-        out_md = Path(args.output).expanduser()
-        out_md.parent.mkdir(parents=True, exist_ok=True)
-        out_md.write_text(md, encoding="utf-8")
+        top_senders = stats.pop("_internal_senders_for_diag", [])
+        if stats["overview"]["target_messages"] == 0:
+            preview = ", ".join(f"{name}({cnt})" for name, cnt in top_senders) or "<none>"
+            print(
+                f"warning: matched 0 messages for target={args.target}; top senders detected: {preview}",
+                file=sys.stderr,
+            )
 
-        if args.json_out:
-            out_json = Path(args.json_out).expanduser()
-            out_json.parent.mkdir(parents=True, exist_ok=True)
-            out_json.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+        ensure_private_dir(out_md.parent)
+        atomic_write_text(out_md.parent.resolve(), out_md.resolve() if not out_md.is_symlink() else out_md, md, private_mode=True)
+
+        if out_json is not None:
+            ensure_private_dir(out_json.parent)
+            atomic_write_text(
+                out_json.parent.resolve(),
+                out_json.resolve() if not out_json.is_symlink() else out_json,
+                json.dumps(stats, ensure_ascii=False, indent=2) + "\n",
+                private_mode=True,
+            )
     except (OSError, json.JSONDecodeError, csv.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
     summary_out: Dict[str, Any] = {
-        "output": str(out_md),
+        "output": out_md.name,
+        "effective_target": list(args.target),
+        "effective_self": list(self_names),
         "total_content_messages": stats["overview"]["total_content_messages"],
         "target_messages": stats["overview"]["target_messages"],
         "recommended_mode": stats["overview"]["recommended_distillation_mode"],
