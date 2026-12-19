@@ -13,7 +13,7 @@
   - `scripts/profile_writer.py` exports **only** the self-contained `SKILL.md` and minimal metadata (never raw chat dumps or private logs).
   - The built-in privacy gate automatically blocks export if unredacted secrets, private keys, raw URLs, phone numbers, national IDs, or email addresses remain in the generated markdown.
 - **Before publishing or open-sourcing this skill repository on GitHub**:
-  - Run `python scripts/security_privacy_audit.py --root .` and verify **0 errors**.
+  - Run `python3 -B scripts/security_privacy_audit.py --root . --strict` (Windows: `python -B scripts/security_privacy_audit.py --root . --strict`) and verify **0 errors, 0 warnings**.
   - Confirm `git status` shows no `profiles/`, no personal chat exports, and no personal aliases or local user paths.
 
 ## 3. Ethical & Emotional Health Boundaries

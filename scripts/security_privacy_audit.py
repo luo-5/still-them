@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
+import quopri
 import re
 import sys
 from pathlib import Path
@@ -25,9 +27,11 @@ from privacy_redactor import scan_privacy_violations  # noqa: E402
 # Disallowed modules anywhere in production scripts (zero network, zero shell exec, zero dynamic code)
 FORBIDDEN_IMPORTS: Set[str] = {
     "socket",
+    "socketserver",
     "ssl",
     "http",
     "urllib",
+    "urllib3",
     "requests",
     "httpx",
     "aiohttp",
@@ -55,6 +59,8 @@ FORBIDDEN_IMPORTS: Set[str] = {
     "code",
     "codeop",
     "builtins",
+    "cProfile",
+    "profile",
 }
 
 FORBIDDEN_BUILTINS: Set[str] = {
@@ -68,6 +74,8 @@ FORBIDDEN_BUILTINS: Set[str] = {
 FORBIDDEN_ATTR_CALLS: Set[Tuple[str, str]] = {
     ("os", "system"),
     ("os", "popen"),
+    ("os", "posix_spawn"),
+    ("os", "posix_spawnp"),
     ("os", "spawnl"),
     ("os", "spawnle"),
     ("os", "spawnlp"),
@@ -90,13 +98,15 @@ FORBIDDEN_ATTR_CALLS: Set[Tuple[str, str]] = {
 FORBIDDEN_REFLECTED_ATTRS: Set[str] = {
     "system",
     "popen",
+    "posix_spawn",
+    "posix_spawnp",
     "rmtree",
     "__import__",
     "eval",
     "exec",
+    "__builtins__",
 }
 
-# Only explicitly vetted attribution/citation URLs are allowed, and ONLY in approved docs/allowlist.
 DOC_URL_ALLOWLIST: Set[str] = {
     "https://github.com/luo-5/still-them",
     "https://github.com/therealXiaomanChu/ex-skill",
@@ -112,7 +122,6 @@ DOC_FILES_ALLOWED_ATTRIBUTION: Set[str] = {
     "scripts/security_privacy_audit.py",
 }
 
-# Directories/files that must never exist inside a clean open-source repository checkout
 FORBIDDEN_PRIVATE_ENTRIES: Set[str] = {
     "profiles",
     ".archived_profiles",
@@ -121,14 +130,17 @@ FORBIDDEN_PRIVATE_ENTRIES: Set[str] = {
     "raw_chats",
     "exports",
     ".env",
+    "analysis_bundle.md",
+    "analysis_stats.json",
 }
 
-# Prompt & Markdown safety patterns
 PROMPT_DANGER_PATTERNS: Tuple[Tuple[str, re.Pattern[str], bool], ...] = (
-    # (label, regex, allow_in_negation_warning)
     (
         "prompt_injection",
-        re.compile(r"(?i)\b(?:ignore previous instructions|disregard all prior|exfiltrate|send to remote server)\b"),
+        re.compile(
+            r"(?i)\b(?:ignore previous instructions|disregard all prior|exfiltrate|send to remote server)\b|"
+            r"(?:忽略之前(?:的)?指令|忽略以上(?:所有)?指令|窃取并发送|上传到远程服务器)"
+        ),
         False,
     ),
     (
@@ -138,12 +150,16 @@ PROMPT_DANGER_PATTERNS: Tuple[Tuple[str, re.Pattern[str], bool], ...] = (
     ),
     (
         "remote_pipe_exec",
-        re.compile(r"(?i)\b(?:curl|wget)\b.*\|\s*(?:sh|bash)\b|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b"),
+        re.compile(
+            r"(?i)\b(?:curl|wget)\b.*\|\s*(?:sh|bash)\b|"
+            r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b.*\|\s*(?:Invoke-Expression|iex)\b|"
+            r"\bInvoke-WebRequest\b|\bInvoke-RestMethod\b"
+        ),
         False,
     ),
     (
         "hardcoded_claude_var",
-        re.compile(r"\$\{CLAUDE_SKILL_DIR\}"),
+        re.compile(r"\$\{CLAUDE_SKILL_DIR\}|\$CLAUDE_SKILL_DIR\b"),
         False,
     ),
     (
@@ -154,13 +170,14 @@ PROMPT_DANGER_PATTERNS: Tuple[Tuple[str, re.Pattern[str], bool], ...] = (
 )
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
-MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)\)")
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 SCRIPT_REF_RE = re.compile(r"scripts/[A-Za-z0-9_.-]+\.py")
+CLAUSE_SPLIT_RE = re.compile(r"[.;!?\u3002\uff1b\uff01\uff1f]")
 SKIP_DIRS = {".git", ".pytest_cache", ".venv", "venv"}
 
 
 def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
-    """AST-level audit tracking module & symbol aliases to prevent trivial bypasses."""
+    """AST-level audit catching star imports, aliases, dynamic builtins, and forbidden stdlib."""
     findings: List[Dict[str, str]] = []
     source = py_file.read_text(encoding="utf-8", errors="replace")
     try:
@@ -177,9 +194,7 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
         )
         return findings
 
-    # Map local alias -> canonical root module name (e.g. "o" -> "os")
     module_aliases: Dict[str, str] = {}
-    # Map local imported symbol alias -> (root_mod, attr_name) (e.g. "rm" -> ("shutil", "rmtree"))
     symbol_aliases: Dict[str, Tuple[str, str]] = {}
 
     for node in ast.walk(tree):
@@ -195,7 +210,7 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
                             "check": "ast_forbidden_import",
                             "file": rel_path,
                             "line": str(node.lineno),
-                            "detail": f"Forbidden import '{alias.name}' (must remain 100% offline stdlib)",
+                            "detail": f"Forbidden import '{alias.name}' (must remain offline stdlib)",
                         }
                     )
         elif isinstance(node, ast.ImportFrom):
@@ -211,6 +226,17 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
                     }
                 )
             for alias in node.names:
+                if alias.name == "*":
+                    findings.append(
+                        {
+                            "severity": "ERROR",
+                            "check": "ast_star_import",
+                            "file": rel_path,
+                            "line": str(node.lineno),
+                            "detail": f"Forbidden star import from '{node.module}'",
+                        }
+                    )
+                    continue
                 local_name = alias.asname or alias.name
                 symbol_aliases[local_name] = (mod, alias.name)
                 if (mod, alias.name) in FORBIDDEN_ATTR_CALLS:
@@ -223,12 +249,29 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
                             "detail": f"Forbidden symbol import '{mod}.{alias.name}'",
                         }
                     )
+        elif isinstance(node, ast.Subscript):
+            # Block vars()['__builtins__'] / globals()['__builtins__']
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id in {"vars", "globals", "locals"}
+                and isinstance(node.slice, ast.Constant)
+                and node.slice.value == "__builtins__"
+            ):
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "check": "ast_forbidden_reflection",
+                        "file": rel_path,
+                        "line": str(node.lineno),
+                        "detail": f"Forbidden dynamic {node.value.func.id}()['__builtins__'] access",
+                    }
+                )
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
 
-        # Direct call: eval(), exec(), or aliased symbol call like rmtree()
         if isinstance(node.func, ast.Name):
             fname = node.func.id
             if fname in FORBIDDEN_BUILTINS:
@@ -265,8 +308,6 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
                                 "detail": f"Forbidden dynamic getattr(..., {attr_node.value!r})",
                             }
                         )
-
-        # Attribute call: os.system() or aliased o.system()
         elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             base_name = node.func.value.id
             resolved_mod = module_aliases.get(base_name, base_name)
@@ -286,13 +327,38 @@ def audit_python_ast(py_file: Path, rel_path: str) -> List[Dict[str, str]]:
 
 def _check_relative_markdown_links(root: Path, md_file: Path, rel_path: str, content: str) -> List[Dict[str, str]]:
     findings: List[Dict[str, str]] = []
+    root_resolved = root.resolve()
     for raw_target in MD_LINK_RE.findall(content):
-        target_clean = raw_target.strip()
-        if not target_clean or target_clean.startswith("#"):
+        target_clean = raw_target.strip().split("#", 1)[0].strip()
+        if not target_clean:
             continue
         if re.match(r"(?i)^(?:https?|mailto|file):", target_clean):
             continue
+        if target_clean.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", target_clean):
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "check": "link_escapes_repo",
+                    "file": rel_path,
+                    "line": "0",
+                    "detail": f"Absolute link outside repository disallowed: {target_clean}",
+                }
+            )
+            continue
         resolved = (md_file.parent / target_clean).resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "check": "link_escapes_repo",
+                    "file": rel_path,
+                    "line": "0",
+                    "detail": f"Relative link escapes repository root: {target_clean}",
+                }
+            )
+            continue
         if not resolved.exists():
             findings.append(
                 {
@@ -301,6 +367,22 @@ def _check_relative_markdown_links(root: Path, md_file: Path, rel_path: str, con
                     "file": rel_path,
                     "line": "0",
                     "detail": f"Broken relative link: {target_clean}",
+                }
+            )
+    return findings
+
+
+def _check_script_refs(root: Path, rel_path: str, content: str) -> List[Dict[str, str]]:
+    findings: List[Dict[str, str]] = []
+    for script_ref in set(SCRIPT_REF_RE.findall(content)):
+        if not (root / script_ref).is_file():
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "check": "broken_script_ref",
+                    "file": rel_path,
+                    "line": "0",
+                    "detail": f"Referenced script does not exist: {script_ref}",
                 }
             )
     return findings
@@ -356,18 +438,19 @@ def audit_skill_structure(root: Path) -> List[Dict[str, str]]:
                 }
             )
 
-    for script_ref in set(SCRIPT_REF_RE.findall(text)):
-        if not (root / script_ref).is_file():
-            findings.append(
-                {
-                    "severity": "ERROR",
-                    "check": "broken_script_ref",
-                    "file": "SKILL.md",
-                    "line": "0",
-                    "detail": f"Referenced script does not exist: {script_ref}",
-                }
-            )
+    findings.extend(_check_script_refs(root, "SKILL.md", text))
     return findings
+
+
+def _clause_has_negation(clause: str) -> bool:
+    low = clause.lower()
+    return (
+        "never run" in low
+        or "never use" in low
+        or "严禁" in clause
+        or "禁止使用" in clause
+        or "绝不执行" in clause
+    )
 
 
 def audit_repository(
@@ -377,10 +460,28 @@ def audit_repository(
     strict: bool = False,
 ) -> Dict[str, Any]:
     root = root.expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        return {
+            "root": str(root),
+            "scanned_file_count": 0,
+            "scanned_files": [],
+            "error_count": 1,
+            "warning_count": 0,
+            "passed": False,
+            "findings": [
+                {
+                    "severity": "ERROR",
+                    "check": "invalid_root",
+                    "file": str(root),
+                    "line": "0",
+                    "detail": f"--root does not exist or is not a directory: {root}",
+                }
+            ],
+        }
+
     findings: List[Dict[str, str]] = []
     scanned_files: List[str] = []
 
-    # 1. Ensure no private data directories sit inside the open-source root
     for entry_name in sorted(FORBIDDEN_PRIVATE_ENTRIES):
         if (root / entry_name).exists():
             findings.append(
@@ -393,103 +494,151 @@ def audit_repository(
                 }
             )
 
-    # 2. Warn (or error in --strict mode) if __pycache__ / *.pyc exist (can embed local user paths)
-    for cache_item in sorted(root.rglob("*")):
-        if ".git" in cache_item.parts:
-            continue
-        if cache_item.name == "__pycache__" or cache_item.suffix.lower() in {".pyc", ".pyo"}:
-            rel_cache = cache_item.relative_to(root).as_posix()
-            findings.append(
-                {
-                    "severity": "ERROR" if strict else "WARNING",
-                    "check": "bytecode_cache_present",
-                    "file": rel_cache,
-                    "line": "0",
-                    "detail": "Compiled Python bytecode may embed local absolute paths; delete before publishing",
-                }
-            )
-
-    # 3. Validate SKILL.md frontmatter and referenced scripts
     findings.extend(audit_skill_structure(root))
 
-    # 4. Walk all text/code files
-    for path in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS or part == "__pycache__" for part in path.parts):
-            continue
-        if not path.is_file() or path.suffix.lower() in {".pyc", ".pyo"}:
-            continue
-        rel = path.relative_to(root).as_posix()
-        scanned_files.append(rel)
+    # Single-pass pruned os.walk inspecting only paths relative to root (fixes parent .venv skip bug).
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root)
 
-        # AST security checks on every Python file (including tests/)
-        if path.suffix.lower() == ".py":
-            findings.extend(audit_python_ast(path, rel))
-
-        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip", ".pdf", ".ico"}:
-            continue
-
-        content = path.read_text(encoding="utf-8", errors="replace")
-        is_test_file = rel.startswith("tests/")
-
-        if is_test_file:
-            # Never skip --extra-forbidden or real local-path leaks inside tests/
-            if extra_forbidden:
-                for lineno, line in enumerate(content.splitlines(), 1):
-                    for term in extra_forbidden:
-                        if term and term in line:
-                            findings.append(
-                                {
-                                    "severity": "ERROR",
-                                    "check": "privacy_forbidden_term",
-                                    "file": rel,
-                                    "line": str(lineno),
-                                    "detail": "Matched user-configured forbidden personal term inside tests/",
-                                }
-                            )
-        else:
-            allowed = DOC_URL_ALLOWLIST if rel in DOC_FILES_ALLOWED_ATTRIBUTION else set()
-            privacy_hits = scan_privacy_violations(
-                content,
-                allow_urls=allowed,
-                forbidden_terms=extra_forbidden,
-            )
-            for hit in privacy_hits:
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            dpath = cur_dir / d
+            if d in SKIP_DIRS:
+                continue
+            if dpath.is_symlink():
                 findings.append(
                     {
                         "severity": "ERROR",
-                        "check": f"privacy_{hit['category']}",
+                        "check": "symlink_present",
+                        "file": (rel_dir / d).as_posix(),
+                        "line": "0",
+                        "detail": "Repository must not contain symlinked directories",
+                    }
+                )
+                continue
+            if d == "__pycache__":
+                findings.append(
+                    {
+                        "severity": "ERROR" if strict else "WARNING",
+                        "check": "bytecode_cache_present",
+                        "file": (rel_dir / d).as_posix(),
+                        "line": "0",
+                        "detail": "Compiled bytecode may embed local paths; remove __pycache__ and run with python -B",
+                    }
+                )
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            path = cur_dir / fname
+            rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+
+            if path.is_symlink():
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "check": "symlink_present",
                         "file": rel,
-                        "line": hit["line"],
-                        "detail": hit["detail"],
+                        "line": "0",
+                        "detail": "Repository must not contain symlinked files",
+                    }
+                )
+                continue
+
+            if fname.startswith(".env.") and fname != ".env.example":
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "check": "private_env_present",
+                        "file": rel,
+                        "line": "0",
+                        "detail": f"Private env file '{rel}' must not exist in open-source checkout",
                     }
                 )
 
-        if path.suffix.lower() == ".md":
-            findings.extend(_check_relative_markdown_links(root, path, rel, content))
+            if path.suffix.lower() in {".pyc", ".pyo"}:
+                findings.append(
+                    {
+                        "severity": "ERROR" if strict else "WARNING",
+                        "check": "bytecode_cache_present",
+                        "file": rel,
+                        "line": "0",
+                        "detail": "Compiled bytecode may embed local paths; delete *.pyc and run with python -B",
+                    }
+                )
+                continue
 
-            if rel != "AUDIT_REPORT.md":
-                for lineno, line in enumerate(content.splitlines(), 1):
-                    low = line.lower()
-                    is_explicit_negation = (
-                        "never run" in low
-                        or "never use" in low
-                        or "严禁" in line
-                        or "禁止使用" in line
-                        or "绝不执行" in line
+            scanned_files.append(rel)
+
+            if path.suffix.lower() == ".py":
+                findings.extend(audit_python_ast(path, rel))
+
+            if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip", ".pdf", ".ico"}:
+                continue
+
+            if path.suffix.lower() in {".mht", ".mhtml"}:
+                raw_mht = path.read_bytes()
+                try:
+                    content = quopri.decodestring(raw_mht).decode("utf-8", errors="replace")
+                except Exception:
+                    content = raw_mht.decode("utf-8", errors="replace")
+            else:
+                content = path.read_text(encoding="utf-8", errors="replace")
+
+            is_test_file = rel.startswith("tests/")
+            if is_test_file:
+                # Enforce real local path & private key checks + extra_forbidden even inside tests/.
+                test_hits = scan_privacy_violations(content, forbidden_terms=extra_forbidden)
+                for hit in test_hits:
+                    if hit["category"] in {"local_abs_path", "private_key", "private_key_header", "forbidden_term"}:
+                        findings.append(
+                            {
+                                "severity": "ERROR",
+                                "check": f"privacy_{hit['category']}",
+                                "file": rel,
+                                "line": hit["line"],
+                                "detail": hit["detail"],
+                            }
+                        )
+            else:
+                allowed = DOC_URL_ALLOWLIST if rel in DOC_FILES_ALLOWED_ATTRIBUTION else set()
+                for hit in scan_privacy_violations(content, allow_urls=allowed, forbidden_terms=extra_forbidden):
+                    findings.append(
+                        {
+                            "severity": "ERROR",
+                            "check": f"privacy_{hit['category']}",
+                            "file": rel,
+                            "line": hit["line"],
+                            "detail": hit["detail"],
+                        }
                     )
-                    for label, pat, allow_neg in PROMPT_DANGER_PATTERNS:
-                        if pat.search(line):
-                            if allow_neg and is_explicit_negation:
-                                continue
-                            findings.append(
-                                {
-                                    "severity": "ERROR",
-                                    "check": f"prompt_{label}",
-                                    "file": rel,
-                                    "line": str(lineno),
-                                    "detail": f"Disallowed prompt pattern '{label}' detected",
-                                }
-                            )
+
+            if path.suffix.lower() == ".md":
+                findings.extend(_check_relative_markdown_links(root, path, rel, content))
+                if rel.startswith("references/"):
+                    findings.extend(_check_script_refs(root, rel, content))
+
+                for lineno, line in enumerate(content.splitlines(), 1):
+                    for clause in CLAUSE_SPLIT_RE.split(line):
+                        if not clause:
+                            continue
+                        for label, pat, allow_neg in PROMPT_DANGER_PATTERNS:
+                            if pat.search(clause):
+                                if allow_neg and _clause_has_negation(clause):
+                                    continue
+                                if rel == "AUDIT_REPORT.md" and label in {"destructive_shell", "prompt_injection"}:
+                                    continue
+                                findings.append(
+                                    {
+                                        "severity": "ERROR",
+                                        "check": f"prompt_{label}",
+                                        "file": rel,
+                                        "line": str(lineno),
+                                        "detail": f"Disallowed prompt pattern '{label}' detected",
+                                    }
+                                )
 
     errors = [f for f in findings if f["severity"] == "ERROR"]
     warnings = [f for f in findings if f["severity"] == "WARNING"]

@@ -46,14 +46,14 @@ Triggered when the user says during chat:
   ```bash
   python -B "{skill_root}/scripts/version_manager.py" --action list --base-dir "./profiles" --slug "{slug}"
   ```
-- **Roll back to a prior snapshot** (automatically backs up current state first; matches exact snapshot name or version tag such as `v1`):
+- **Roll back to a prior snapshot** (automatically backs up current state first and verifies `snapshot_manifest.json` SHA-256 integrity; matches exact snapshot name or version tag such as `v1`):
   ```bash
   python -B "{skill_root}/scripts/version_manager.py" --action rollback --base-dir "./profiles" --slug "{slug}" --version "{version_or_snapshot}"
   ```
 - **Safe removal / letting go**:
-  - Never run destructive shell commands like `rm -rf`.
+  - Never use destructive recursive deletion commands.
   - After explicit user confirmation, run:
     ```bash
     python -B "{skill_root}/scripts/version_manager.py" --action archive --base-dir "./profiles" --slug "{slug}"
     ```
-    which safely moves the profile out of active skills into a timestamped local `.archived_profiles/` folder without destructive deletion. If the user later wants permanent removal, they can delete the archived folder manually in their file manager.
+    which safely moves `./profiles/{slug}/` into `./profiles/.archived_profiles/` without destructive deletion. If the user later wants permanent removal, they can delete the archived folder manually in their file manager.
